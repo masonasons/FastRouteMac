@@ -1,0 +1,7 @@
+# The CMake build tree, which also holds every fetched dependency.
+build/
+build-*/
+dist/
+.DS_Store
+*.xcuserstate
+xcuserdata/

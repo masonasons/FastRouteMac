@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>      <string>en</string>
+    <key>CFBundleExecutable</key>             <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+    <key>CFBundleIconFile</key>               <string>${MACOSX_BUNDLE_ICON_FILE}</string>
+    <key>CFBundleIdentifier</key>             <string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
+    <key>CFBundleInfoDictionaryVersion</key>  <string>6.0</string>
+    <key>CFBundleName</key>                   <string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
+    <key>CFBundleDisplayName</key>            <string>FastRoute</string>
+    <key>CFBundlePackageType</key>            <string>APPL</string>
+    <key>CFBundleShortVersionString</key>     <string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+    <key>CFBundleVersion</key>                <string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
+    <key>LSMinimumSystemVersion</key>         <string>14.2</string>
+    <key>LSApplicationCategoryType</key>      <string>public.app-category.music</string>
+    <key>NSHighResolutionCapable</key>        <true/>
+    <key>NSPrincipalClass</key>               <string>NSApplication</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
+    <!-- Input Device and audio interface blocks. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>FastRoute routes audio from your input devices into your sessions.</string>
+    <!-- Application and System Audio blocks: Core Audio process taps. -->
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>FastRoute captures audio from applications and from the system for the Application and System Audio blocks.</string>
+    <!-- The Net Receive and Net Send blocks discover each other on the local network. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>FastRoute sends and receives audio between computers on your network with the Net Send and Net Receive blocks.</string>
+    <key>NSBonjourServices</key>
+    <array/>
+</dict>
+</plist>

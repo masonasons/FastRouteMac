@@ -1,0 +1,166 @@
+#pragma once
+// ---------------------------------------------------------------------------
+// The contract between the pieces of the macOS user interface.
+//
+// The Windows build's app.h, re-expressed for AppKit. Every function here has
+// a Windows counterpart of the same name and the same meaning; what changed is
+// only HWND -> NSWindow*, and a few Win32 mechanics (message loops, WM_APP
+// messages, accelerator tables) that AppKit does not have and does not need.
+//
+// Which file implements what:
+//   sessions_runtime.mm  running engines, startup sessions, saving the store
+//   appdelegate.mm       NSApplication delegate, the menu bar, single instance
+//   sessions_window.mm   the main window: Sessions and Schedule tabs
+//   session_window.mm    one session: blocks library, block list, status
+//   block_dialogs.mm     every block's parameters dialog (EditBlockParams)
+//   plugin_dialog.mm     an external plugin's parameters (EditPluginBlock)
+//   dialogs.mm           settings, hotkeys, schedule events, prompts, error
+//                        log, about, export/import, confirm exit, record folder
+//   statusitem.mm        the menu bar item, which is the Windows tray icon
+//   hotkeys.mm           global (Carbon) and window-scoped hotkeys
+//   scheduler.mm         the schedule's clock
+//   updater_ui.mm        Check for Updates and the timed checks
+//   controls.mm          the shared toolkit in controls.h
+//
+// Everything here is main-thread only unless it says otherwise.
+// ---------------------------------------------------------------------------
+#import <Cocoa/Cocoa.h>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "util.h"
+#include "model.h"
+#include "audio/audio.h"
+
+// ---- strings --------------------------------------------------------------
+NSString*    NS(const std::wstring& s);
+NSString*    NS(const wchar_t* s);
+std::wstring WS(NSString* s);
+
+// ---- running engines (sessions_runtime.mm) --------------------------------
+bool StartSession(NSWindow* owner, int sessionId);
+void StopSession(int sessionId);
+void StopAllSessions();
+bool SessionRunning(int sessionId);
+bool AnySessionRunning();
+bool SessionStatus(int sessionId, Engine::Status* st);
+// Pushes edits into a running session without a restart. No-op when stopped.
+bool ApplyLiveEdit(NSWindow* owner, int sessionId);
+// The same, with nothing to report to: errors go to the log.
+void ApplyLiveEditQuiet(int sessionId);
+bool PerformBlockAction(int sessionId, int blockIndex, int action);
+bool StartSessionSilently(int sessionId, std::wstring* err);
+void RunStartupSessions();
+// Refreshes every list that shows run state, and the hotkey table.
+void NotifySessionStateChanged(int sessionId);
+// g_store.Save(), then re-registers every hotkey. An error is put on screen
+// over `owner` (or logged, when owner is null) and false returned.
+bool SaveStore(NSWindow* owner);
+
+// ---- scheduler (scheduler.mm) ---------------------------------------------
+void SchedulerStart();                 // the timer, a few times a minute
+void SchedulerTick();
+void SchedulerForget(int eventId);
+void ScheduleMarkCurrent(ScheduleEvent& e);
+long long ScheduleNowMinutes();
+std::wstring ScheduleNextText(const ScheduleEvent& e);
+
+// ---- the menu bar item (statusitem.mm) ------------------------------------
+// FastRoute hides to the menu bar the way the Windows build hides to the
+// notification area: every window goes, sessions keep running, and the item
+// exists only while hidden. Its menu offers Show, Settings and Quit.
+bool IsHiddenToTray();
+void HideToTray();
+void ShowFromTray();
+void ToggleTray();
+void TrayUpdateTip();                  // "FastRoute - 2 sessions running"
+
+// ---- hotkeys (hotkeys.mm) -------------------------------------------------
+// Registers g_store.settings.showHide as a global hotkey, replacing any
+// previous one. False, with a reason, when the system refuses it.
+bool ApplyAppHotkey(std::wstring* err);
+void UnregisterAppHotkey();
+// Registers every session and block hotkey in the document (and the action
+// keys of running sessions), replacing the previous set.
+void RefreshItemHotkeys();
+void ClearItemHotkeys();
+// Installs the local event monitor that reads window-scoped keys while a
+// FastRoute window is key. Called once at launch.
+void InstallWindowHotkeyMonitor();
+// True when `vk` (a Windows virtual-key code, as the document stores keys)
+// has a key on a Mac keyboard; MacKeyCodeForVk gives its kVK_* code, or -1.
+int  MacKeyCodeForVk(int vk);
+// The hotkey a key event is, in the document's terms: mods as HK_* bits and
+// the key as a Windows virtual-key code. False for a key with no such code.
+bool HotkeyFromEvent(NSEvent* e, int* mods, int* vk);
+
+// ---- windows --------------------------------------------------------------
+NSWindow* MainWindow();
+void ShowMainWindow();                 // brings it (and session windows) back
+void OpenSessionWindow(int sessionId);
+void CloseSessionWindow(int sessionId);
+void CloseAllSessionWindows();
+void SetSessionWindowsVisible(bool show);
+NSWindow* SessionWindowFor(int sessionId);
+int  SessionWindowIdFor(NSWindow* w);  // 0 if it is not a session window
+void RefreshMainList();
+void RefreshScheduleList();
+void RefreshSessionWindow(int sessionId);
+// Everything remembered about removals from one session's block list, dropped.
+void ForgetBlockUndo(int sessionId);
+// Selects the session in the main window's list, for an undo or an import.
+void SelectSessionInMainList(int sessionId);
+
+// ---- dialogs --------------------------------------------------------------
+bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
+                   std::wstring& name);
+
+// What Apply does on a block's parameters dialog: the edited copy of the block
+// is written into its session and pushed into the running graph, and the
+// dialog stays open. Supplied by the session window. False means it did not
+// take, and something has already been said about it.
+using BlockApplyFn = std::function<bool(const Block& edited)>;
+
+// A block's parameters, modal over `parent`. `b` is edited in place on OK;
+// true when it was. `apply` is called for Apply (Command+Shift+A). Plugin
+// blocks are handed on to EditPluginBlock.
+bool EditBlockParams(NSWindow* parent, Block& b, BlockApplyFn apply);
+bool EditPluginBlock(NSWindow* parent, Block& b, BlockApplyFn apply);
+
+enum HotkeyFor
+{
+    HF_SESSION = 0,     // starts and stops the session
+    HF_BLOCK   = 1,     // switches one block on and off
+    HF_ACTION  = 2,     // does something to a running block
+};
+// `what` completes "Hotkey for ...".
+bool EditHotkey(NSWindow* parent, const std::wstring& what, Hotkey& hk, int forWhat);
+bool EditBlockActions(NSWindow* parent, Block& b);
+bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e);
+
+// Command+Shift+O: reveal the folder a session's Recorder writes into.
+// `preferBlock` is the selected block, or -1.
+void OpenRecordFolder(NSWindow* owner, int sessionId, int preferBlock);
+
+// Export and import one session as a .fastroute file.
+void ExportSession(NSWindow* owner, const Session& s);
+int  ImportSession(NSWindow* owner);        // the new session's id, or 0
+
+void ShowAboutDialog();
+void ShowErrorLogDialog();
+void ShowSettingsDialog(NSWindow* parent);
+
+// Asks before quitting while sessions are running. True to go ahead.
+bool ConfirmExitWhileRunning(NSWindow* owner, bool forUpdate = false);
+
+// ---- updating (updater_ui.mm) ---------------------------------------------
+void ShowCheckForUpdates(bool silent);
+void StartUpdateChecks();
+void StopUpdateChecks();
+void CheckForUpdatesOnStartup();
+
+// ---- quitting -------------------------------------------------------------
+// Set once a quit has been agreed to (by the exit question, or by an update
+// that already asked), so applicationShouldTerminate does not ask again.
+extern bool g_quitAgreed;
