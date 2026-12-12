@@ -154,3 +154,28 @@ BOOL PickFolder(NSWindow* owner, NSString* title, std::wstring& path);
 // Says something through VoiceOver without moving focus - for the status line
 // changes that a sighted user would notice on screen.
 void Announce(NSString* text);
+
+// ---- removal undo ---------------------------------------------------------
+
+// What a window's Undo and Redo mean when no text field has the focus: the
+// last removal, named. Both the main window (sessions) and each session
+// window (blocks) have their own stack; see UndoStack in model.h.
+@protocol FRRemovalUndoTarget <NSObject>
+// "Undo Removing Microphone", or nil when there is nothing to undo.
+- (NSString*)removalUndoTitle;
+- (NSString*)removalRedoTitle;
+- (void)undoRemoval;
+- (void)redoRemoval;
+@end
+
+// The window class for the main window and the session windows. Its undo:
+// and redo: go to the text being edited when an editable text field or view
+// has the focus - so Command-Z in a name field undoes typing - and to
+// `removalUndo` otherwise, retitling the Edit menu items to say what they
+// will do, and greying them when there is nothing.
+@interface FRWindow : NSWindow
+@property (nonatomic, weak) id<FRRemovalUndoTarget> removalUndo;
+// Escape: YES closes the window (a session window), NO ignores it (the main
+// window, where Escape pressed one window too many used to quit FastRoute).
+@property (nonatomic) BOOL escapeCloses;
+@end

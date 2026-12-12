@@ -164,3 +164,92 @@ void CheckForUpdatesOnStartup();
 // Set once a quit has been agreed to (by the exit question, or by an update
 // that already asked), so applicationShouldTerminate does not ask again.
 extern bool g_quitAgreed;
+
+// ---------------------------------------------------------------------------
+// The menu bar, and who answers it
+//
+// macOS has one menu bar for the whole application, built by appdelegate.mm.
+// Its items send these actions to the first responder (target nil), so
+// whichever window is in front answers through the responder chain and
+// enables or retitles the item in validateMenuItem: - "Run Session" against
+// "Stop Session", "Undo Removing Microphone". A window that does not answer an
+// action has the item greyed out, which is how the Block menu is dead in the
+// main window.
+//
+//   FastRoute  About FastRoute                showAbout:
+//              Check for Updates...           checkForUpdates:
+//              Settings...            Cmd-,   showSettings:
+//              Hide to Menu Bar       Cmd-H   hideToTray:
+//              Quit FastRoute         Cmd-Q   terminate:
+//   File       New Session            Cmd-N   newSession:
+//              New Scheduled Event  Sh-Cmd-N  newScheduledEvent:
+//              Import Session...      Cmd-I   importSession:
+//              Export Session...      Cmd-E   exportSession:
+//              Close Window           Cmd-W   performClose:
+//   Edit       Undo                   Cmd-Z   undo:
+//              Redo                 Sh-Cmd-Z  redo:   (and Cmd-Y, redo:)
+//              Cut / Copy / Paste     Cmd-X/C/V   cut: copy: paste:
+//              Paste Above          Sh-Cmd-V  pasteAbove:
+//              Delete                         delete:
+//              Select All             Cmd-A   selectAll:
+//   Session    Open                           openSession:
+//              Run Session / Stop     Cmd-R   runStopSession:
+//              Run at Startup (check)         toggleRunAtStartup:
+//              Session Hotkey...              editSessionHotkey:
+//              Rename...              F2      renameItem:
+//              Delete Session                 deleteSession:
+//              Open Recording Folder Sh-Cmd-O openRecordFolder:
+//   Block      Add to Session                 addBlock:
+//              Edit Parameters...             editBlock:
+//              Enabled (check)                toggleBlockEnabled:
+//              Move Up               Cmd-Up   moveBlockUp:
+//              Move Down             Cmd-Down moveBlockDown:
+//              Volume Up             Opt-Up   volumeUp:
+//              Volume Down           Opt-Down volumeDown:
+//              Block Hotkey...                editBlockHotkey:
+//              Action Hotkeys...              editActionHotkeys:
+//              Remove Block                   delete:
+//   Window     Minimize, Zoom, Sessions (Cmd-0: showMainWindow:), window list
+//   Help       FastRoute Help                 showHelp:
+//              Error Log                      showErrorLog:
+//
+// cut:, copy:, paste: and delete: are the standard selectors on purpose: when
+// a text field has the focus it answers them itself, so Command-C in a field
+// copies text and in the block list copies the block - the Windows rule, got
+// for nothing. undo: and redo: are the same, through FRWindow (controls.h).
+//
+// Return, Space, Delete and Shift-F10 in the lists are handled by the lists
+// themselves (FRList, or the session window's own tables), not the menu.
+// Escape closes a session window and does nothing in the main window.
+// ---------------------------------------------------------------------------
+@protocol FRMenuActions
+@optional
+- (IBAction)showAbout:(id)sender;
+- (IBAction)checkForUpdates:(id)sender;
+- (IBAction)showSettings:(id)sender;
+- (IBAction)hideToTray:(id)sender;
+- (IBAction)newSession:(id)sender;
+- (IBAction)newScheduledEvent:(id)sender;
+- (IBAction)importSession:(id)sender;
+- (IBAction)exportSession:(id)sender;
+- (IBAction)pasteAbove:(id)sender;
+- (IBAction)openSession:(id)sender;
+- (IBAction)runStopSession:(id)sender;
+- (IBAction)toggleRunAtStartup:(id)sender;
+- (IBAction)editSessionHotkey:(id)sender;
+- (IBAction)renameItem:(id)sender;
+- (IBAction)deleteSession:(id)sender;
+- (IBAction)openRecordFolder:(id)sender;
+- (IBAction)addBlock:(id)sender;
+- (IBAction)editBlock:(id)sender;
+- (IBAction)toggleBlockEnabled:(id)sender;
+- (IBAction)moveBlockUp:(id)sender;
+- (IBAction)moveBlockDown:(id)sender;
+- (IBAction)volumeUp:(id)sender;
+- (IBAction)volumeDown:(id)sender;
+- (IBAction)editBlockHotkey:(id)sender;
+- (IBAction)editActionHotkeys:(id)sender;
+- (IBAction)showMainWindow:(id)sender;
+- (IBAction)showHelp:(id)sender;
+- (IBAction)showErrorLog:(id)sender;
+@end

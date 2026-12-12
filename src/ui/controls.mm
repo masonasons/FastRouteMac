@@ -920,3 +920,70 @@ void InfoBox(WindowHandle owner, const std::wstring& msg)
     NSWindow* w = (__bridge NSWindow*)owner;
     OnMain(^{ ShowAlert(w, m, NO); });
 }
+
+// ---------------------------------------------------------------------------
+// FRWindow
+// ---------------------------------------------------------------------------
+
+@implementation FRWindow
+
+// True when the focus is somewhere typing goes, which is where Command-Z
+// belongs to the text rather than to the list of removals.
+- (BOOL)editingText
+{
+    NSResponder* r = self.firstResponder;
+    if ([r isKindOfClass:[NSTextView class]])
+        return ((NSTextView*)r).isEditable;
+    return NO;
+}
+
+- (void)undo:(id)sender
+{
+    if ([self editingText]) { [self.undoManager undo]; return; }
+    if (_removalUndo && [_removalUndo removalUndoTitle]) [_removalUndo undoRemoval];
+    else NSBeep();
+}
+
+- (void)redo:(id)sender
+{
+    if ([self editingText]) { [self.undoManager redo]; return; }
+    if (_removalUndo && [_removalUndo removalRedoTitle]) [_removalUndo redoRemoval];
+    else NSBeep();
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item
+{
+    if (item.action == @selector(undo:) || item.action == @selector(redo:))
+    {
+        const BOOL isUndo = item.action == @selector(undo:);
+        if ([self editingText])
+        {
+            NSUndoManager* um = self.undoManager;
+            item.title = isUndo ? (um.undoMenuItemTitle ?: @"Undo")
+                                : (um.redoMenuItemTitle ?: @"Redo");
+            return isUndo ? um.canUndo : um.canRedo;
+        }
+        NSString* t = isUndo ? [_removalUndo removalUndoTitle] : [_removalUndo removalRedoTitle];
+        item.title = t ? t : (isUndo ? @"Undo" : @"Redo");
+        return t != nil;
+    }
+    return [super validateMenuItem:item];
+}
+
+- (void)cancelOperation:(id)sender
+{
+    if (_escapeCloses) [self performClose:sender];
+}
+
+- (void)keyDown:(NSEvent*)e
+{
+    // Escape that reached the window unhandled.
+    if (e.keyCode == 53 && !(e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+                             ~NSEventModifierFlagFunction))
+    {
+        [self cancelOperation:self];
+        return;
+    }
+    [super keyDown:e];
+}
+@end
