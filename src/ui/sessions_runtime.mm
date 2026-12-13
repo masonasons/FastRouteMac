@@ -7,6 +7,9 @@
 // was on Windows - the table belongs to the thread the windows live on.
 // ---------------------------------------------------------------------------
 #include "app.h"
+#include <algorithm>
+#include <AudioToolbox/AUComponent.h>
+#include "plugins/plugins.h"
 #include <map>
 #include <memory>
 
@@ -195,4 +198,70 @@ bool SaveStore(NSWindow* owner)
     // rebuilds them. A binding then never points at a block that has moved.
     RefreshItemHotkeys();
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Audio Units in the blocks library, without a scan
+//
+// CLAP and VST3 plugins are files in folders, and finding them means loading
+// each one - other people's code - so that waits for Scan in Settings, as on
+// Windows. Audio Units are different: the system keeps a registry of them, and
+// reading it loads nothing. So they are simply there - read when FastRoute
+// opens, and again whenever the system says the registry has changed, which is
+// what installing or removing one does - with no Scan to remember to press.
+// ---------------------------------------------------------------------------
+
+bool RefreshAudioUnits()
+{
+    std::vector<PluginEntry> next;
+    for (const PluginEntry& e : g_store.settings.plugins)
+        if (e.format != (int)PlugFormat::Au) next.push_back(e);
+    for (const PluginDesc& d : ScanAudioUnits())
+    {
+        PluginEntry e;
+        e.format = (int)d.format;
+        e.path = d.path;
+        e.uid = d.uid;
+        e.name = d.name;
+        e.vendor = d.vendor;
+        next.push_back(e);
+    }
+    std::sort(next.begin(), next.end(), [](const PluginEntry& a, const PluginEntry& b) {
+        const int c = LocaleCompare(a.name, b.name);
+        if (c != 0) return c < 0;
+        return a.format < b.format;
+    });
+
+    bool same = next.size() == g_store.settings.plugins.size();
+    for (size_t i = 0; same && i < next.size(); ++i)
+    {
+        const PluginEntry& a = next[i];
+        const PluginEntry& b = g_store.settings.plugins[i];
+        same = a.format == b.format && a.path == b.path && a.uid == b.uid && a.name == b.name;
+    }
+    if (same) return false;
+    g_store.settings.plugins = std::move(next);
+    std::wstring err;
+    if (!g_store.Save(&err)) LogError(err.empty() ? L"The settings could not be saved." : err);
+    return true;
+}
+
+static void AudioUnitsChanged(CFNotificationCenterRef, void*, CFStringRef, const void*,
+                              CFDictionaryRef)
+{
+    // Posted on whatever thread registered the change; the document belongs
+    // to the main one. The session windows pick the new list up when they
+    // next come to the front.
+    PostToMain([] { RefreshAudioUnits(); });
+}
+
+void WatchAudioUnits()
+{
+    static bool watching = false;
+    if (watching) return;
+    watching = true;
+    CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), nullptr,
+                                    AudioUnitsChanged,
+                                    kAudioComponentRegistrationsChangedNotification,
+                                    nullptr, CFNotificationSuspensionBehaviorDeliverImmediately);
 }

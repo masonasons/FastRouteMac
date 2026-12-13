@@ -52,6 +52,13 @@ void ApplyLiveEditQuiet(int sessionId);
 bool PerformBlockAction(int sessionId, int blockIndex, int action);
 bool StartSessionSilently(int sessionId, std::wstring* err);
 void RunStartupSessions();
+// Puts the system's effect Audio Units into the blocks library's plugin list,
+// keeping the CLAP and VST3 plugins the last Scan found. Loads nothing. True if
+// the list changed (and was saved).
+bool RefreshAudioUnits();
+// Calls RefreshAudioUnits whenever the system's Audio Unit registry changes -
+// an Audio Unit installed or removed while FastRoute is open.
+void WatchAudioUnits();
 // Refreshes every list that shows run state, and the hotkey table.
 void NotifySessionStateChanged(int sessionId);
 // g_store.Save(), then re-registers every hotkey. An error is put on screen

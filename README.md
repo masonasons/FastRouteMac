@@ -102,10 +102,13 @@ What differs is how the platform-specific ones are done:
   device's buffer size and sample rate. An input and an output on one device
   share one I/O callback, so they are sample-locked. Audio MIDI Setup is a
   button away for the rest (clock source, aggregates).
-* **External effects** are CLAP, VST3 *and Audio Units*. Audio Units are found
-  by every scan with no folder to add; CLAP and VST3 are looked for in the
-  folders listed in Settings (`/Library/Audio/Plug-Ins/CLAP` and `VST3`, and
-  the same under your home folder, by default).
+* **External effects** are CLAP, VST3 *and Audio Units*. Audio Units need no
+  scan: the system keeps a list of them, so every effect Audio Unit installed
+  is in the blocks library from launch, and one installed or removed while
+  FastRoute is open appears or goes by itself. CLAP and VST3 are looked for by
+  **Scan** in Settings, in the folders listed there
+  (`/Library/Audio/Plug-Ins/CLAP` and `VST3`, and the same under your home
+  folder, by default), because finding them means loading each one.
 * **Recorder** writes WAV and FLAC itself (libFLAC), MP3 with LAME, AAC in an
   M4A with AudioToolbox, and Ogg Vorbis and Opus with the Xiph libraries. All
   six are always available. The rate, depth and bitrate lists are what each

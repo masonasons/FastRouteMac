@@ -193,6 +193,10 @@ static void BuildMenuBar()
         [NSApp activate];
     }
 
+    // Before the sessions start, so a session with an Audio Unit block finds
+    // the plugin list current; and kept current from then on.
+    RefreshAudioUnits();
+    WatchAudioUnits();
     RunStartupSessions();
 
     // Looking for a new build, if the settings ask for one. Both are no-ops
