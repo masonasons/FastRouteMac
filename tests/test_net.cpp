@@ -414,7 +414,16 @@ struct Level
     double peak = 0.0;
     double db = -200.0;          // the sine's level, from its RMS
     unsigned long long frames = 0;
+    // Whether the receiver's drift correction was resampling. It engages only
+    // after the stream has broken continuity several times, which a slow
+    // shared CI runner can cause; its interpolator then softens a 1 kHz tone
+    // by a few thousandths of a dB, which is the resampler and not the codec.
+    bool resampled = false;
 };
+
+// The level a lossless codec must hand back to: exact, unless the drift
+// correction was engaged, when its interpolation is allowed for too.
+static double LosslessTolerance(const Level& l) { return l.resampled ? 0.01 : 0.001; }
 
 // Sends a 1 kHz sine at half scale (-6.021 dB) through `tx` for `seconds`,
 // reading `rx` in step, as a device period would. The level is measured over
@@ -482,6 +491,8 @@ Level RunTone(NetSink* tx, CaptureSource* rx, double seconds)
     const double rms = std::sqrt(sum / (double)counted);
     l.db = rms > 0 ? 20.0 * std::log10(rms * std::sqrt(2.0)) : -200.0;
     l.frames = rx->FramesIn();
+    l.resampled = rx->Ratio() != 1.0;
+    if (l.resampled) std::printf("  (drift correction engaged: ratio %.6f)\n", rx->Ratio());
     return l;
 }
 
@@ -519,7 +530,7 @@ void TestToneFastRoute()
                     Utf8(NetCodecName(codec)).c_str(), l.peak, l.db, l.frames);
         if (NetCodecIsLossless(codec))
         {
-            CHECK_NEAR(l.db, want, 0.001);
+            CHECK_NEAR(l.db, want, LosslessTolerance(l));
             // Within one 16 bit step: the PCM codecs scale by 32767 both
             // ways, and 0.5 x 32767 rounds to 16384, which reads back as
             // 0.500015. The level is still -6.021 dB to the third place.
@@ -560,7 +571,7 @@ void TestToneVban()
     const Level l = RunTone(tx.get(), rx.get(), 2.0);
     std::printf("  %-32s peak %.6f, %.4f dB, %llu frames\n", "VBAN, 16 bit PCM",
                 l.peak, l.db, l.frames);
-    CHECK_NEAR(l.db, want, 0.001);
+    CHECK_NEAR(l.db, want, LosslessTolerance(l));
     CHECK_NEAR(l.peak, 0.5, 1.0 / 32767.0);
     rx->Stop();
     tx->Stop();
