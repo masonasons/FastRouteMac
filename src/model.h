@@ -630,6 +630,16 @@ struct Block
     bool enabled = true;        // bypassed when false, without leaving the list
     Hotkey hotkey;              // toggles `enabled` from anywhere
 
+    // Which block this is, for as long as FastRoute runs. Added for the Mac's
+    // parameters windows, which stay open while the list is edited around
+    // them - moved, cut, pasted, undone, toggled by a hotkey - and so cannot
+    // keep a position or a pointer: they find their block by this, afresh,
+    // every time. Never written to the document; a block read from it, made
+    // from the library, or pasted gets a new one (NewBlockUid), while a plain
+    // copy keeps it, which is what an undo that puts a block back wants.
+    // 0 is "none yet".
+    unsigned int uid = 0;
+
     BlockKind    Kind() const;
     std::wstring TypeName() const;
     std::wstring ParamSummary() const;
@@ -657,6 +667,27 @@ struct Session
 // a cut block's original is gone by the time it is pasted, so it keeps its
 // keys, while a copied one meets itself and loses them.
 int ClearClashingHotkeys(const Session& s, Block& b);
+
+// ---------------------------------------------------------------------------
+// A block's runtime identity (Block::uid)
+// ---------------------------------------------------------------------------
+
+// A uid no block has had since FastRoute started. Never 0. Main thread only.
+unsigned int NewBlockUid();
+
+// Gives a fresh uid to every block in `s` that has none, or that shares its
+// uid with a block before it. Blocks that already have one of their own keep
+// it. Returns how many were given one.
+int AssignBlockUids(Session& s);
+
+// The block in `s` with this uid, or null. Looked up every time rather than
+// remembered, because the list moves under whoever is asking.
+Block* FindBlockByUid(Session& s, unsigned int uid);
+
+// True when the two would be saved identically: every setting alike, whatever
+// their uids. How a parameters window tells a change from a control merely
+// being set to what it already said.
+bool SameBlockSettings(const Block& a, const Block& b);
 
 // ---------------------------------------------------------------------------
 // One session as a file of its own, for Export and Import
@@ -702,9 +733,9 @@ ImportReport RepointDevices(Session& s,
 //
 // Scoped deliberately to removals, which is what was asked for: somewhere to
 // get a session or a block back from after deleting the wrong one, rather than
-// an undo of every edit there is. A block's parameters already have a Cancel
-// button, and a document-wide undo would be a much larger promise than "I did
-// not mean to press Delete".
+// an undo of every edit there is. A block's parameters window has an undo of
+// its own for its changes, and a document-wide undo would be a much larger
+// promise than "I did not mean to press Delete".
 //
 // Because of that scope Ctrl+Z is not the inverse of the last thing you did,
 // it is the inverse of the last thing you *removed*. Two things keep that from

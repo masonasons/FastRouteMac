@@ -1,6 +1,7 @@
-// The words the block parameter dialogs say, checked against the Windows
+// The words the block parameters windows say, checked against the Windows
 // build's wording: slider readouts, the notes that change with the settings,
-// and the parametric EQ's logarithmic frequency slider. No windows.
+// and the parametric EQ's logarithmic frequency slider. And the runtime block
+// identity those windows find their block by. No windows.
 #include "harness.h"
 #include "model.h"
 #include "ui/block_text.h"
@@ -181,6 +182,105 @@ static void Interface()
     CHECK_EQ_W(AsioChannelText(2, L"Mic 3"), L"3. Mic 3");
 }
 
+static void LiveWindow()
+{
+    CHECK_EQ_W(BlockWindowTitle(L"Microphone", L"Podcast"), L"Microphone \x2014 Podcast");
+    CHECK_EQ_W(BlockWindowTitle(L"Gain", L""), L"Gain");
+
+    // The first clause of a control's name, and nothing long.
+    CHECK_EQ_W(UndoNameFor(L"Threshold, below which the gate shuts"), L"Threshold");
+    CHECK_EQ_W(UndoNameFor(L"Volume"), L"Volume");
+    CHECK_EQ_W(UndoNameFor(L"Stream address:"), L"Stream address");
+    CHECK_EQ_W(UndoNameFor(L""), L"Change");
+    CHECK_EQ_W(UndoNameFor(L"Gain applied to everything above this block"), L"Change");
+
+    // A port is applied only when it is one; blank is the usual port.
+    int port = -1;
+    CHECK(ParsePort(L"", &port) && port == 0);
+    CHECK(ParsePort(L" 6980 ", &port) && port == 6980);
+    CHECK(ParsePort(L"65535", &port) && port == 65535);
+    port = 42;
+    CHECK(!ParsePort(L"70000", &port) && port == 42);
+    CHECK(!ParsePort(L"0", &port));
+    CHECK(!ParsePort(L"12a", &port));
+    CHECK(!ParsePort(L"-1", &port));
+    CHECK(!ParsePort(L"0000080", &port));
+    CHECK(BadPortText(L"70000").find(L"70000 is not a port") == 0);
+
+    CHECK(FolderMissingText(L"/Volumes/Gone/Rec").find(L"/Volumes/Gone/Rec does not exist") == 0);
+    CHECK(std::wstring(NoAppTickedText()).find(L"No application is ticked") == 0);
+}
+
+// The identity a parameters window finds its block by: never written, given
+// on creation and on reading, kept by a copy, and unique within a session.
+static void BlockIdentity()
+{
+    const unsigned int a = NewBlockUid();
+    const unsigned int b = NewBlockUid();
+    CHECK(a != 0 && b != 0 && a != b);
+
+    // Made from the library: a new block, so a new uid each time.
+    LibraryItem item;
+    item.typeId = BT_EFFECT_GAIN;
+    Block x, y;
+    InitBlockFrom(x, item);
+    InitBlockFrom(y, item);
+    CHECK(x.uid != 0 && y.uid != 0 && x.uid != y.uid);
+
+    // A copy keeps it, which is what an undo putting a block back relies on;
+    // a paste asks for a new one.
+    Block copy = x;
+    CHECK(copy.uid == x.uid);
+    Block pasted = x;
+    pasted.uid = NewBlockUid();
+    CHECK(pasted.uid != x.uid);
+
+    // Not part of the settings, and not in the document.
+    CHECK(SameBlockSettings(x, pasted));
+    Block louder = x;
+    louder.volumePct = 50;
+    CHECK(!SameBlockSettings(x, louder));
+    Session one, two;
+    one.name = two.name = L"Same";
+    one.blocks.push_back(x);
+    two.blocks.push_back(pasted);
+    CHECK(SessionToText(one) == SessionToText(two));
+    CHECK(SessionToText(one).find(L"\"uid\"") == std::wstring::npos);
+
+    // Read back, every block gets one of its own, and none of the old ones.
+    Session back;
+    std::wstring err;
+    one.blocks.push_back(y);
+    CHECK(SessionFromText(SessionToText(one), back, &err));
+    CHECK(back.blocks.size() == 2);
+    if (back.blocks.size() == 2)
+    {
+        CHECK(back.blocks[0].uid != 0 && back.blocks[1].uid != 0);
+        CHECK(back.blocks[0].uid != back.blocks[1].uid);
+        CHECK(back.blocks[0].uid != x.uid && back.blocks[1].uid != y.uid);
+        CHECK(SameBlockSettings(back.blocks[0], x));
+    }
+
+    // Filling in: none and duplicates get fresh ones; the rest keep theirs.
+    Session s;
+    Block none;
+    s.blocks = { x, none, x, y };
+    CHECK(AssignBlockUids(s) == 2);
+    CHECK(s.blocks[0].uid == x.uid);
+    CHECK(s.blocks[1].uid != 0);
+    CHECK(s.blocks[2].uid != x.uid && s.blocks[2].uid != 0);
+    CHECK(s.blocks[3].uid == y.uid);
+    CHECK(AssignBlockUids(s) == 0);
+
+    // Found by uid wherever it has moved to.
+    std::swap(s.blocks[0], s.blocks[3]);
+    CHECK(FindBlockByUid(s, x.uid) == &s.blocks[3]);
+    CHECK(FindBlockByUid(s, y.uid) == &s.blocks[0]);
+    CHECK(FindBlockByUid(s, 0) == nullptr);
+    s.blocks.erase(s.blocks.begin() + 3);
+    CHECK(FindBlockByUid(s, x.uid) == nullptr);
+}
+
 void RunTests()
 {
     FrequencySlider();
@@ -190,4 +290,6 @@ void RunTests()
     Recording();
     Network();
     Interface();
+    LiveWindow();
+    BlockIdentity();
 }

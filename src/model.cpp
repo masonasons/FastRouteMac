@@ -291,6 +291,7 @@ std::vector<LibraryItem> BuildLibrary()
 void InitBlockFrom(Block& b, const LibraryItem& item)
 {
     b.typeId = item.typeId;
+    b.uid = NewBlockUid();          // a new block, so a new identity
     if (item.typeId == BT_INPUT_DEVICE || item.typeId == BT_OUTPUT_DEVICE)
         b.deviceName = L"System default";
 
@@ -1022,6 +1023,45 @@ Session* SessionStore::ById(int id)
 }
 
 // ---------------------------------------------------------------------------
+// Block uids
+//
+// A counter rather than anything derived from the block, because two blocks
+// can be identical in every setting and still be two blocks. Process-wide and
+// never reused, so a uid whose block has gone can never come to mean a
+// different block while something still holds it.
+// ---------------------------------------------------------------------------
+
+static unsigned int g_lastBlockUid = 0;
+
+unsigned int NewBlockUid()
+{
+    if (++g_lastBlockUid == 0) ++g_lastBlockUid;    // 0 means "none"
+    return g_lastBlockUid;
+}
+
+int AssignBlockUids(Session& s)
+{
+    int given = 0;
+    for (size_t i = 0; i < s.blocks.size(); ++i)
+    {
+        bool fresh = s.blocks[i].uid == 0;
+        for (size_t j = 0; j < i && !fresh; ++j)
+            if (s.blocks[j].uid == s.blocks[i].uid) fresh = true;
+        if (!fresh) continue;
+        s.blocks[i].uid = NewBlockUid();
+        ++given;
+    }
+    return given;
+}
+
+Block* FindBlockByUid(Session& s, unsigned int uid)
+{
+    if (!uid) return nullptr;
+    for (Block& b : s.blocks) if (b.uid == uid) return &b;
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // One session, to and from JSON
 //
 // Lifted out of SessionStore::Load and ::Save, which had both inline, so
@@ -1221,6 +1261,9 @@ static bool ReadSession(const Json& js, Session& s)
             s.blocks.push_back(b);
         }
     }
+    // Not in the document, so every block read from it is given one here -
+    // which covers loading, importing and anything else that reads a session.
+    AssignBlockUids(s);
     return true;
 }
 
@@ -1478,6 +1521,16 @@ std::wstring SessionToText(const Session& s)
     copy.id = 0;
     doc.Set(L"session", WriteSession(copy));
     return doc.Serialise();
+}
+
+// Through the writer rather than field by field, so that a setting added to
+// Block later is compared without anybody having to remember to add it here.
+bool SameBlockSettings(const Block& a, const Block& b)
+{
+    Session sa, sb;
+    sa.blocks.push_back(a);
+    sb.blocks.push_back(b);
+    return WriteSession(sa).Serialise() == WriteSession(sb).Serialise();
 }
 
 bool SessionFromText(const std::wstring& text, Session& out, std::wstring* err)

@@ -12,8 +12,8 @@
 //   appdelegate.mm       NSApplication delegate, the menu bar, single instance
 //   sessions_window.mm   the main window: Sessions and Schedule tabs
 //   session_window.mm    one session: blocks library, block list, status
-//   block_dialogs.mm     every block's parameters dialog (EditBlockParams)
-//   plugin_dialog.mm     an external plugin's parameters (EditPluginBlock)
+//   block_dialogs.mm     every block's live parameters window (OpenBlockParams)
+//   plugin_dialog.mm     an external plugin's parameters, in that window
 //   dialogs.mm           settings, hotkeys, schedule events, prompts, error
 //                        log, about, export/import, confirm exit, record folder
 //   statusitem.mm        the menu bar item, which is the Windows tray icon
@@ -118,17 +118,27 @@ void SelectSessionInMainList(int sessionId);
 bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
                    std::wstring& name, bool allowEmpty = false);
 
-// What Apply does on a block's parameters dialog: the edited copy of the block
-// is written into its session and pushed into the running graph, and the
-// dialog stays open. Supplied by the session window. False means it did not
-// take, and something has already been said about it.
-using BlockApplyFn = std::function<bool(const Block& edited)>;
-
-// A block's parameters, modal over `parent`. `b` is edited in place on OK;
-// true when it was. `apply` is called for Apply (Command+Shift+A). Plugin
-// blocks are handed on to EditPluginBlock.
-bool EditBlockParams(NSWindow* parent, Block& b, BlockApplyFn apply);
-bool EditPluginBlock(NSWindow* parent, Block& b, BlockApplyFn apply);
+// A block's parameters, in a live window of their own beside `near` (its
+// session window). There are no OK, Apply or Cancel buttons: every change is
+// saved and pushed into the running session as it is made, Command-Z undoes
+// it, and Escape or Command-W closes the window. It is not modal, and this
+// returns as soon as the window is up - nothing may assume the edit is over.
+//
+// The window finds its block by uid (Block::uid) every time, so it follows the
+// block however the list is changed around it, and closes when the block or
+// its session goes. One window per block: asking again for a block whose
+// window is open brings that window forward. Plugin blocks are built by
+// plugin_dialog.mm, the rest by block_dialogs.mm.
+void OpenBlockParams(NSWindow* near, int sessionId, unsigned int blockUid);
+// Closes every parameters window of one session's blocks, as its session
+// window closes.
+void CloseBlockParams(int sessionId);
+// Brings a session's parameters windows up to date after the document was
+// changed by something other than them - a hotkey, the list, an undo: a
+// window whose block has gone closes, a renamed block or session is retitled,
+// and a changed setting is shown. Called by RefreshSessionWindow; a window
+// whose own change caused the refresh is left exactly as it is.
+void SyncBlockParams(int sessionId);
 
 enum HotkeyFor
 {
