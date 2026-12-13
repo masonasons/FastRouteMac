@@ -13,3 +13,8 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+fr_test(test_recorder test_recorder.cpp)
+# The stream harness reads through a capture's Ring, which belongs to the
+# coreaudio area; ring_weak.cpp stands in for it until that area is merged and
+# gives way to the real one, being weak, once it is.
+fr_test(test_stream test_stream.cpp ring_weak.cpp)

@@ -4,6 +4,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 extern "C" {
@@ -15,10 +18,10 @@ extern "C" {
 // ---------------------------------------------------------------------------
 // Ogg Vorbis and Opus recording
 //
-// Windows has no encoder for either, the same gap the stream block runs into
-// from the other direction. The libraries are in the build for that, so they
-// serve here too and a recording can be made in the same formats a stream can
-// be played in.
+// Neither Windows nor macOS has an encoder for either, the same gap the
+// stream block runs into from the other direction. The libraries are in the
+// build for that, so they serve here too and a recording can be made in the
+// same formats a stream can be played in.
 //
 // Both write an Ogg stream by hand: libogg does the framing, and what goes
 // into the pages is the codec's business.
@@ -31,7 +34,7 @@ namespace {
 static int NextSerial()
 {
     static long counter = 0;
-    return (int)(GetTickCount() ^ (DWORD)(++counter * 2654435761u));
+    return (int)((uint32_t)GetTickCount64() ^ (uint32_t)(++counter * 2654435761u));
 }
 
 class OggWriterBase : public Recorder
@@ -63,7 +66,8 @@ protected:
     bool OpenFile(const std::wstring& path, std::wstring* err)
     {
         m_path = path;
-        if (_wfopen_s(&m_f, path.c_str(), L"wb") != 0 || !m_f)
+        m_f = WFopen(path, "wb");
+        if (!m_f)
         {
             if (err) *err = L"Could not create " + path;
             return false;
@@ -200,12 +204,25 @@ protected:
     {
         if (!m_dspUp || frames == 0) return;
 
-        float** dst = vorbis_analysis_buffer(&m_vd, (int)frames);
-        for (size_t i = 0; i < frames; ++i)
-            for (int c = 0; c < kChannels; ++c)
-                dst[c][i] = buf[i * kChannels + c];
-        vorbis_analysis_wrote(&m_vd, (int)frames);
-        Drain();
+        // In slices, never the whole chunk at once. libvorbis works on the
+        // stack in proportion to what it is handed in one go - alloca, at the
+        // end of a stream - and a writer thread that has fallen behind, or a
+        // Buffer block saving minutes of audio, hands over hundreds of
+        // thousands of frames at a time. On macOS a secondary thread has
+        // 512 KB of stack, and that was enough to overflow it.
+        const size_t kSlice = 4096;
+        while (frames > 0)
+        {
+            const size_t n = frames < kSlice ? frames : kSlice;
+            float** dst = vorbis_analysis_buffer(&m_vd, (int)n);
+            for (size_t i = 0; i < n; ++i)
+                for (int c = 0; c < kChannels; ++c)
+                    dst[c][i] = buf[i * kChannels + c];
+            vorbis_analysis_wrote(&m_vd, (int)n);
+            Drain();
+            buf += n * kChannels;
+            frames -= n;
+        }
     }
 
     void Finish() override
@@ -321,13 +338,27 @@ protected:
 
     void Finish() override
     {
-        if (m_enc && !m_block.empty())
+        if (m_enc)
         {
-            // The tail is padded out to a whole frame; the granule position
-            // still says how much of it is real, so a decoder drops the rest.
+            // The encoder holds its lookahead back, so the last pre-skip's
+            // worth of what it was given has not come out of it yet. That
+            // much silence goes in after the real audio to push it out -
+            // without it, the last few milliseconds of every recording were
+            // lost, which the round trip harness measured as 6 ms short.
+            //
+            // The tail is then padded out to whole frames; the granule
+            // position still says how much of it is real, and the last packet
+            // is marked as the end of the stream, so a decoder drops the rest.
             size_t real = m_block.size() / kChannels;
-            m_block.resize((size_t)kFrameSamples * kChannels, 0.0f);
-            EncodeOneFrame(m_block.data(), (int)real);
+            m_block.resize(m_block.size() + (size_t)m_preSkip * kChannels, 0.0f);
+            const size_t frame = (size_t)kFrameSamples * kChannels;
+            m_block.resize((m_block.size() + frame - 1) / frame * frame, 0.0f);
+            for (size_t at = 0; at < m_block.size(); at += frame)
+            {
+                const int here = (int)(real < (size_t)kFrameSamples ? real : kFrameSamples);
+                real -= (size_t)here;
+                EncodeOneFrame(m_block.data() + at, here, at + frame >= m_block.size());
+            }
             m_block.clear();
         }
         if (m_osUp)
@@ -399,21 +430,31 @@ private:
 
     // `real` is how many of the frame's samples are actual audio, which is all
     // of them except in the last frame of the file.
-    void EncodeOneFrame(const float* pcm, int real = kFrameSamples)
+    // `last` marks the end of the stream, which is what entitles a decoder to
+    // trim the padding off the final frame.
+    void EncodeOneFrame(const float* pcm, int real = kFrameSamples, bool last = false)
     {
         m_packet.resize(4000);
         int bytes = opus_encode_float(m_enc, pcm, kFrameSamples,
                                       m_packet.data(), (opus_int32)m_packet.size());
         if (bytes < 0) return;
 
-        m_granule += real;
+        m_real += real;
+        m_encoded += kFrameSamples;
 
+        // A granule position counts every sample the decoder will produce up
+        // to the end of this packet, pre-skip included - which is the number
+        // of samples encoded, not the number of real ones plus the pre-skip.
+        // The two differ by exactly the pre-skip, and writing the second, as
+        // this used to, put every page 6.5 ms later than its audio and left a
+        // decoder no way to know where the last frame's real audio ended. Only
+        // the final packet says less than was encoded: that is the end trim.
         ogg_packet op{};
         op.packet = m_packet.data();
         op.bytes = bytes;
-        op.granulepos = m_granule + m_preSkip;
+        op.granulepos = last ? m_real + m_preSkip : m_encoded;
         op.packetno = m_packetNo++;
-        op.e_o_s = 0;
+        op.e_o_s = last ? 1 : 0;
         ogg_stream_packetin(&m_os, &op);
 
         ogg_page og;
@@ -430,7 +471,8 @@ private:
     ogg_stream_state m_os{};
     bool m_osUp = false;
     int m_preSkip = 0;
-    long long m_granule = 0;
+    long long m_real = 0;       // real samples encoded so far
+    long long m_encoded = 0;    // every sample encoded, padding included
     long long m_packetNo = 0;
     std::vector<float> m_block;
     std::vector<unsigned char> m_packet;
