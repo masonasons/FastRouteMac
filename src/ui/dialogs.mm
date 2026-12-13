@@ -1046,13 +1046,12 @@ void ShowErrorLogDialog()
 // runs on its own thread so the dialog stays answerable, and reports back on
 // the main thread rather than touching any control from off it.
 //
-// Each folder goes through ScanFolder, which is the one place that decides
-// which thread a scan happens on. If the plugin layer finds that some modules
-// must be loaded on the main thread (a VST3 that touches AppKit while its
-// factory is made, say), set kScanOnMainThread: each folder is then scanned on
-// the main queue, one at a time, and the dialog still answers between them.
-// To get that down to one module at a time, ScanFolder is where to walk the
-// folder and hand each module to ScanClapModule or ScanVst3Module the same way.
+// The scan runs on a thread of its own and the plugin layer hops to the main
+// thread for each module it loads (RunOnMainThread, in the common run loop
+// modes, so it is served while this modal dialog is up). The main thread is
+// therefore only ever busy for one module at a time, and the dialog answers in
+// between. Nothing here may wait for the scan on the main thread: it would be
+// waiting for itself. kScanOnMainThread is left off; it predates that hop.
 // ---------------------------------------------------------------------------
 
 static const bool kScanOnMainThread = false;
