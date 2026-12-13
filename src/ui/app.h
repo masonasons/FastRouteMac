@@ -113,6 +113,12 @@ void ForgetBlockUndo(int sessionId);
 void SelectSessionInMainList(int sessionId);
 
 // ---- dialogs --------------------------------------------------------------
+// The questions below are sheets on `parent` (a window of their own when it is
+// not on screen), synchronous, with a button named for what it does; true when
+// it was pressed and the value written back, false for Cancel.
+//
+// A name. The button is named from the caption: "New ..." creates, "Rename
+// ..." renames, "Add ..." and "Exclude ..." add, anything else saves.
 // `allowEmpty` is for a block's own name, where clearing it means "call it by
 // its type again"; everywhere else an empty name is refused.
 bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
@@ -136,24 +142,36 @@ enum HotkeyFor
     HF_BLOCK   = 1,     // switches one block on and off
     HF_ACTION  = 2,     // does something to a running block
 };
-// `what` completes "Hotkey for ...".
+// `what` completes "Hotkey for ...". The button is Set.
 bool EditHotkey(NSWindow* parent, const std::wstring& what, Hotkey& hk, int forWhat);
+// Every action key of one block; Save. Each key's own question is a sheet on
+// this one.
 bool EditBlockActions(NSWindow* parent, Block& b);
+// Add for an event the schedule does not have yet (by e.id), Save for one it
+// does.
 bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e);
 
 // Command+Shift+O: reveal the folder a session's Recorder writes into.
 // `preferBlock` is the selected block, or -1.
 void OpenRecordFolder(NSWindow* owner, int sessionId, int preferBlock);
 
-// Export and import one session as a .fastroute file.
+// Export and import one session as a .fastroute file. The panels are sheets
+// on `owner` and neither waits for them: an export writes the file, and an
+// import adds the session, selects it in the main window and opens it, once
+// the panel has been answered.
 void ExportSession(NSWindow* owner, const Session& s);
-int  ImportSession(NSWindow* owner);        // the new session's id, or 0
+void ImportSession(NSWindow* owner);
 
+// Ordinary windows, one of each, non-modal: asked for again, the open one
+// comes forward. Settings puts each change into effect and saves it as it is
+// made; `near` is the window it opens beside, and may be nil.
 void ShowAboutDialog();
 void ShowErrorLogDialog();
-void ShowSettingsDialog(NSWindow* parent);
+void ShowSettingsDialog(NSWindow* near);
 
-// Asks before quitting while sessions are running. True to go ahead.
+// Asks before quitting while sessions are running, as a sheet on the window in
+// front (or an alert of its own when `owner` is nil), and waits for the
+// answer. True to go ahead.
 bool ConfirmExitWhileRunning(NSWindow* owner, bool forUpdate = false);
 
 // ---- updating (updater_ui.mm) ---------------------------------------------

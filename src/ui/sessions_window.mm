@@ -740,15 +740,11 @@ static void SelectRow(NSTableView* t, NSInteger i)
     if (s) ExportSession(_window, *s);
 }
 
+// The panel is a sheet that answers later; ImportSession selects and opens
+// the new session itself once it has been read.
 - (void)importSession:(id)sender
 {
-    const int id = ImportSession(_window);
-    if (id)
-    {
-        [self showTab:kTabSessions focusList:YES];
-        [self refreshSessions];
-        [self selectSessionId:id];
-    }
+    ImportSession(_window);
 }
 
 // Edit > Delete: whichever list is showing.

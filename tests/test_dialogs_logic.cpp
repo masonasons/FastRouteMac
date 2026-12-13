@@ -1,6 +1,7 @@
 // The decisions behind the dialogs: the schedule's date arithmetic, what the
-// quit question says, the hotkey notes and refusals, the action rows, the
-// error log's text, export file names and the import report. No windows.
+// quit question says, the hotkey notes and refusals, Settings' notes, the
+// names of the sheets' buttons, the action rows, the error log's text, export
+// file names and the import report. No windows.
 #include "harness.h"
 #include "ui/dialogs_logic.h"
 #include "keys.h"
@@ -78,6 +79,10 @@ static void QuitQuestion()
     CHECK(Contains(upd, L"Installing the update stops them"));
     CHECK(Contains(upd, L"Later costs nothing"));
     CHECK(!Contains(upd, L"Quitting"));
+
+    // The headline is the question, and it names what the buttons do.
+    CHECK(Contains(dlg::ConfirmExitTitle(false), L"Quit FastRoute"));
+    CHECK(Contains(dlg::ConfirmExitTitle(true), L"Install the update"));
 }
 
 static dlg::HotkeyFields Fields(bool on, int mods, const wchar_t* typed, bool global = true,
@@ -131,6 +136,62 @@ static void HotkeyNotes()
                    L"not a key a Mac keyboard has"));
     CHECK(Contains(dlg::HotkeyRefusal(Fields(true, 0, L"R"), true), L"global hotkey"));
     CHECK(!Contains(dlg::HotkeyRefusal(Fields(true, 0, L"R"), false), L"global"));
+}
+
+static void SettingsNotes()
+{
+    // Off is off, whatever the fields still remember; on compares everything
+    // that decides what gets registered.
+    Hotkey a, b;
+    a.mods = HK_WIN; a.vk = 'R';
+    CHECK(dlg::SameHotkey(a, b));
+    a.enabled = b.enabled = true;
+    CHECK(!dlg::SameHotkey(a, b));
+    b.mods = HK_WIN; b.vk = 'R';
+    CHECK(dlg::SameHotkey(a, b));
+    b.global = false;
+    CHECK(!dlg::SameHotkey(a, b));
+    b.global = true;
+    b.mods |= HK_SHIFT;
+    CHECK(!dlg::SameHotkey(a, b));
+
+    // Half a hotkey: what is missing, and which key still works meanwhile.
+    Hotkey kept;
+    kept.enabled = true; kept.mods = HK_WIN | HK_SHIFT; kept.vk = 'R';
+    CHECK_EQ_W(dlg::PendingHotkeyNote(L"Choose a modifier.", kept),
+               L"Choose a modifier. Until then, Shift+Command+R stays the hotkey.");
+    CHECK_EQ_W(dlg::PendingHotkeyNote(L"Choose a modifier.", Hotkey()),
+               L"Choose a modifier. Until then, there is no hotkey.");
+
+    // Refused by the system: why, and that the old key is back.
+    CHECK_EQ_W(dlg::RefusedHotkeyNote(L"Taken.", kept),
+               L"Taken. Shift+Command+R is still the hotkey.");
+    CHECK_EQ_W(dlg::RefusedHotkeyNote(L"", Hotkey()),
+               L"That hotkey could not be registered. There is still no hotkey.");
+
+    // The recording folder is only remarked on when it is not there.
+    CHECK(dlg::RecordFolderNote(L"", false).empty());
+    CHECK(dlg::RecordFolderNote(L"/Volumes/Rec", true).empty());
+    CHECK(Contains(dlg::RecordFolderNote(L"/Volumes/Rec", false),
+                   L"/Volumes/Rec does not exist at the moment."));
+
+    CHECK(Contains(dlg::ScanResultText(0, 1), L"in 1 folder or among"));
+    CHECK(Contains(dlg::ScanResultText(0, 3), L"in 3 folders"));
+    CHECK(Contains(dlg::ScanResultText(1, 2), L"1 plugin found."));
+    CHECK(Contains(dlg::ScanResultText(12, 2), L"12 plugins found."));
+}
+
+static void SheetButtons()
+{
+    // Named for what they do, from the caption the caller already gives.
+    CHECK_EQ_W(dlg::NameActionTitle(L"New Session"), L"Create");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Rename Session"), L"Rename");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Rename Block"), L"Rename");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Add Application"), L"Add");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Exclude Application"), L"Add");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Name"), L"Save");
+    CHECK_EQ_W(dlg::NameActionTitle(L""), L"Save");
+    CHECK_EQ_W(dlg::NameActionTitle(L"Ne"), L"Save");
 }
 
 static void ActionsAndLog()
@@ -208,6 +269,8 @@ void RunTests()
     Dates();
     QuitQuestion();
     HotkeyNotes();
+    SettingsNotes();
+    SheetButtons();
     ActionsAndLog();
     ExportImport();
 }
