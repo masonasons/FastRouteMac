@@ -414,13 +414,9 @@ public:
         m_rate = rate;
 
         const UInt32 buffer = ca::BufferFrameSize(dev);
-        UInt32 most = buffer;
-        AudioValueRange range = {};
-        if (ca::Get(dev, kAudioDevicePropertyBufferFrameSizeRange,
-                    kAudioObjectPropertyScopeGlobal, &range))
-            most = std::max(most, (UInt32)range.mMaximum);
-        size_t frames = std::max<size_t>((size_t)most, (size_t)kMaxRenderBlock);
-        if (frames > 65536) frames = 65536;
+        // Capped at what the graph is ever asked for at once; a bigger device
+        // cycle is rendered in pieces (see DeviceRenderer's Open).
+        const size_t frames = (size_t)kMaxRenderBlock;
         m_scratch.assign(frames * kChannels, 0.0f);
 
         m_source = std::move(source);

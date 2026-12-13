@@ -103,6 +103,14 @@ std::wstring Engine::KeyFor(const Block& b)
                        b.nameTemplate.c_str(), b.recFormat, b.bitrateKbps,
                        b.recMode, b.recRateHz, b.recBits);
     }
+    if (b.typeId == BT_FX_PLUGIN)
+    {
+        // Which plugin it is: another plugin is another instance, built and
+        // started on its own before the graph is locked (see Phase B). The
+        // parameter values are not in it - those are pushed at a live one.
+        return FormatW(L"plug|%d|%s|%s", b.plugFormat, b.plugPath.c_str(),
+                       b.plugUid.c_str());
+    }
     return b.typeId;
 }
 
@@ -340,6 +348,15 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
             // Gain is applied by Render() directly, so it has no Effect object.
             n->fx = MakeEffectFor(b.typeId);
             if (n->fx && !n->fx->Start(m_rate, err)) return false;
+            // Configured here as well as in Phase E, because here nothing is
+            // locked and nothing is playing it yet. A plugin block loads and
+            // starts its plugin in Configure, which is other people's code and
+            // can take seconds - an Audio Unit v3 spins the run loop while it
+            // is made - and doing that inside m_graph would stop every output
+            // in the session for as long, and could re-enter the engine from
+            // the main thread's timers. Phase E's Configure then finds the
+            // plugin already loaded and only pushes the values.
+            if (n->fx) n->fx->Configure(b);
         }
         else if (b.typeId == BT_OUT_RECORDER)
         {

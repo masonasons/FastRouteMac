@@ -450,16 +450,12 @@ struct DeviceRenderer::Impl : public ca::DeviceStream::Client
         bufferFrames.store((unsigned)queued);
         periodFrames.store((unsigned)((double)buffer * scale));
 
-        // Big enough that one call to the source covers a whole cycle at any
-        // buffer size the device allows, so the master's graph runs once per
-        // cycle rather than in pieces.
-        UInt32 most = 0;
-        AudioValueRange range = {};
-        if (ca::Get(dev, kAudioDevicePropertyBufferFrameSizeRange,
-                    kAudioObjectPropertyScopeGlobal, &range))
-            most = (UInt32)range.mMaximum;
-        size_t frames = std::max<size_t>((size_t)std::max(buffer, most), (size_t)kMaxRenderBlock);
-        if (frames > 65536) frames = 65536;
+        // Never more than kMaxRenderBlock: that is the most the graph is ever
+        // asked for at once - its effects and its own buffers are sized for it,
+        // and a larger request would resize them on this thread. A device
+        // cycle bigger than that (an interface set to 8192 frames, say) is
+        // simply rendered in pieces by Cycle's loop.
+        const size_t frames = (size_t)kMaxRenderBlock;
         mix.assign(frames * kChannels, 0.0f);
         return true;
     }

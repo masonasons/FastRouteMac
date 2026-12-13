@@ -52,8 +52,13 @@ public:
 
     void Stop() override
     {
-        if (!m_running) return;
-        m_running = false;
+        // Under the lock: the writer tests m_running under it before it
+        // sleeps, so clearing it outside could lose the wakeup and hang join().
+        {
+            std::lock_guard<std::mutex> g(m_lock);
+            if (!m_running) return;
+            m_running = false;
+        }
         m_wake.notify_all();
         if (m_thread.joinable()) m_thread.join();
         Finish();

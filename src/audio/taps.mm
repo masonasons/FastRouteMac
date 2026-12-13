@@ -882,6 +882,31 @@ private:
                 Teardown();
         }
 
+        // The aggregate's clock, which the process lists say nothing about. An
+        // application block is clocked by the default output as it was when
+        // the tap was built: if that has changed, or the clock device has
+        // gone, or something has reclocked it (Audio MIDI Setup, another
+        // application), the aggregate is built again - otherwise the block
+        // goes silent, or plays at the wrong speed through a converter set up
+        // for the old rate, until the process list happens to change.
+        if (m_tap != kAudioObjectUnknown && m_agg != kAudioObjectUnknown)
+        {
+            bool stale = false;
+            if (m_mode == Mode::Include)
+            {
+                NSString* now = DeviceUIDOf(DefaultOutputDevice());
+                if (now && m_clockUID && ![now isEqualToString:m_clockUID]) stale = true;
+            }
+            UInt32 alive = 1;
+            if (GetValue(m_agg, kAudioDevicePropertyDeviceIsAlive, &alive) && !alive)
+                stale = true;
+            Float64 rate = 0;
+            if (GetValue(m_agg, kAudioDevicePropertyNominalSampleRate, &rate) && rate > 0 &&
+                (int)rate != m_srcRate)
+                stale = true;
+            if (stale) Teardown();
+        }
+
         const std::vector<AudioObjectID> objs = ObjectsFor(m_targets());
 
         // An inclusive tap with nothing to include is no tap. Every process it
@@ -985,6 +1010,7 @@ private:
         // tap the default output, which is where most applications are
         // playing. The tap is drift compensated against it either way.
         NSString* clockUID = deviceUID ? deviceUID : DeviceUIDOf(DefaultOutputDevice());
+        m_clockUID = clockUID;
 
         NSString* aggUID = [NSString stringWithFormat:@"net.fastroute.tap.%@",
                                                       m_uuid.UUIDString];
@@ -1023,7 +1049,17 @@ private:
         if (!Layout(err)) return false;
 
         st = AudioDeviceCreateIOProcID(m_agg, &TapCapture::IOProc, this, &m_proc);
-        if (st == noErr) st = AudioDeviceStart(m_agg, m_proc);
+        if (st == noErr)
+        {
+            // The clock device is a sub-device, so its own inputs and outputs
+            // are in the aggregate too. Left on, a headset's or an
+            // interface's microphone would be opened - the orange indicator,
+            // and quite possibly a microphone permission prompt - for a block
+            // that only ever wanted the tap. Only the tap's streams stay on.
+            KeepOnlyStreams(true, true);      // the tap: the last input stream
+            KeepOnlyStreams(false, false);    // nothing is played through it
+            st = AudioDeviceStart(m_agg, m_proc);
+        }
         if (st != noErr)
         {
             if (err) *err = FormatW(L"%s could not be started (%s).",
@@ -1031,6 +1067,29 @@ private:
             return false;
         }
         return true;
+    }
+
+    // Switches off this IOProc's use of the aggregate's streams in one
+    // direction, keeping the last one on when `keepLast` - the tap's stream,
+    // which comes after the clock device's own. Counted in streams rather than
+    // buffers: a non-interleaved stream is several buffers. Another client of
+    // the devices underneath is not affected.
+    void KeepOnlyStreams(bool input, bool keepLast)
+    {
+        AudioObjectPropertyAddress a = Addr(kAudioDevicePropertyIOProcStreamUsage,
+                                            input ? kAudioObjectPropertyScopeInput
+                                                  : kAudioObjectPropertyScopeOutput);
+        UInt32 size = 0;
+        if (AudioObjectGetPropertyDataSize(m_agg, &a, 0, nullptr, &size) != noErr ||
+            size < sizeof(AudioHardwareIOProcStreamUsage))
+            return;
+        std::vector<unsigned char> raw(size);
+        auto* u = reinterpret_cast<AudioHardwareIOProcStreamUsage*>(raw.data());
+        u->mIOProc = (void*)m_proc;
+        if (AudioObjectGetPropertyData(m_agg, &a, 0, nullptr, &size, u) != noErr) return;
+        for (UInt32 i = 0; i < u->mNumberStreams; ++i)
+            u->mStreamIsOn[i] = (keepLast && i + 1 == u->mNumberStreams) ? 1 : 0;
+        AudioObjectSetPropertyData(m_agg, &a, 0, nullptr, size, u);
     }
 
     // Where in the aggregate's input the tap's audio is, and at what rate, and
@@ -1079,6 +1138,7 @@ private:
         if (!GetValue(m_agg, kAudioDevicePropertyNominalSampleRate, &srcRate) || srcRate <= 0)
             srcRate = fmt.mSampleRate > 0 ? fmt.mSampleRate : (Float64)m_rate;
 
+        m_srcRate = (int)srcRate;
         if (m_res) { speex_resampler_destroy(m_res); m_res = nullptr; }
         m_stereo.assign(kChunk * kChannels, 0.0f);
         if ((int)srcRate != m_rate)
@@ -1216,6 +1276,8 @@ private:
     AudioDeviceIOProcID m_proc = nullptr;
     NSUUID* m_uuid = nil;
     NSString* m_deviceUID = nil;
+    NSString* m_clockUID = nil;          // the aggregate's clock device
+    int m_srcRate = 0;                   // the rate m_res was set up for
     std::vector<AudioObjectID> m_objs;     // what the tap names now
     bool m_reported = false;
 

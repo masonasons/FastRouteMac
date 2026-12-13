@@ -41,8 +41,12 @@ public:
 
     void Stop() override
     {
-        if (!m_running) return;
-        m_running = false;
+        // Under the lock, for the same lost-wakeup reason as RecordSink::Stop.
+        {
+            std::lock_guard<std::mutex> g(m_lock);
+            if (!m_running) return;
+            m_running = false;
+        }
         m_wake.notify_all();
         if (m_thread.joinable()) m_thread.join();
         Close();

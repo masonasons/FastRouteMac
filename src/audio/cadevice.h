@@ -132,14 +132,23 @@ inline void ZeroBuffers(AudioBufferList* list)
             memset(list->mBuffers[i].mData, 0, list->mBuffers[i].mDataByteSize);
 }
 
-// Frames in this cycle, from whichever side has buffers.
+// Frames in this cycle, from the first buffer on either side that is really
+// there. A stream switched off for this IOProc (an output on a device whose
+// input is being captured, say) can still appear in the list with no data and
+// no size, and taking the frame count from it would make every cycle empty.
 inline UInt32 CycleFrames(const AudioBufferList* in, const AudioBufferList* out)
 {
     const AudioBufferList* l[2] = { out, in };
     for (const AudioBufferList* list : l)
-        if (list && list->mNumberBuffers > 0 && list->mBuffers[0].mNumberChannels > 0)
-            return list->mBuffers[0].mDataByteSize /
-                   (list->mBuffers[0].mNumberChannels * (UInt32)sizeof(float));
+    {
+        if (!list) continue;
+        for (UInt32 i = 0; i < list->mNumberBuffers; ++i)
+        {
+            const AudioBuffer& b = list->mBuffers[i];
+            if (!b.mData || b.mDataByteSize == 0 || b.mNumberChannels == 0) continue;
+            return b.mDataByteSize / (b.mNumberChannels * (UInt32)sizeof(float));
+        }
+    }
     return 0;
 }
 
