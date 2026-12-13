@@ -515,6 +515,30 @@ std::wstring WS(NSString* s)
     return l;
 }
 
+// Names a control for VoiceOver three ways, because AppKit is not consistent
+// about which one a given control answers from: the control's own label, its
+// cell's (text fields, popups and buttons are exposed through their cells), and
+// the title element - the visible label beside it, which is the relationship
+// AppKit itself draws between a label and the control it labels.
+static void LabelControl(NSView* control, NSString* text, NSView* titleView)
+{
+    control.accessibilityLabel = text;
+    if ([control isKindOfClass:[NSControl class]])
+    {
+        NSCell* cell = ((NSControl*)control).cell;
+        if (cell) cell.accessibilityLabel = text;
+    }
+    if (titleView)
+    {
+        control.accessibilityTitleUIElement = titleView;
+        if ([control isKindOfClass:[NSControl class]] && ((NSControl*)control).cell)
+            ((NSControl*)control).cell.accessibilityTitleUIElement = titleView;
+        // The label itself then need not be a stop of its own: VoiceOver reads
+        // it as the control's name.
+        titleView.accessibilityElement = NO;
+    }
+}
+
 // One labelled row: the label on the left, the control (and anything after it)
 // on the right. The label is the control's accessibility label too.
 - (void)addLabelled:(NSString*)label control:(NSView*)control extra:(NSView*)extra
@@ -526,7 +550,7 @@ std::wstring WS(NSString* s)
         [views addObject:l];
         NSString* clean = [label stringByTrimmingCharactersInSet:
                            [NSCharacterSet characterSetWithCharactersInString:@": "]];
-        control.accessibilityLabel = clean;
+        LabelControl(control, clean, l);
     }
     [views addObject:control];
     if (extra) [views addObject:extra];
