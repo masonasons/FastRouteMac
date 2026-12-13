@@ -1,0 +1,178 @@
+// ---------------------------------------------------------------------------
+// Running engines, keyed by the stable session id
+//
+// The Windows build's main.cpp, less the message loop: AppKit runs that. What
+// is left is the table of running engines and the few functions everything
+// else starts, stops and asks about sessions through. Main thread only, as it
+// was on Windows - the table belongs to the thread the windows live on.
+// ---------------------------------------------------------------------------
+#include "app.h"
+#include <map>
+#include <memory>
+
+static std::map<int, std::unique_ptr<Engine>> g_engines;
+
+bool SessionRunning(int sessionId)
+{
+    auto it = g_engines.find(sessionId);
+    return it != g_engines.end() && it->second->Running();
+}
+
+bool AnySessionRunning()
+{
+    for (const auto& kv : g_engines)
+        if (kv.second && kv.second->Running()) return true;
+    return false;
+}
+
+static bool StartSessionInto(int sessionId, std::wstring* err)
+{
+    Session* s = g_store.ById(sessionId);
+    if (!s)
+    {
+        if (err) *err = L"That session no longer exists.";
+        return false;
+    }
+
+    StopSession(sessionId);
+
+    std::unique_ptr<Engine> e(new Engine());
+    if (!e->Start(*s, err)) return false;
+
+    g_engines[sessionId] = std::move(e);
+    NotifySessionStateChanged(sessionId);
+    return true;
+}
+
+bool StartSession(NSWindow* owner, int sessionId)
+{
+    std::wstring err;
+    if (StartSessionInto(sessionId, &err)) return true;
+    ErrorBox((__bridge WindowHandle)owner,
+             err.empty() ? L"The session could not be started." : err);
+    return false;
+}
+
+bool StartSessionSilently(int sessionId, std::wstring* err)
+{
+    return StartSessionInto(sessionId, err);
+}
+
+void StopSession(int sessionId)
+{
+    auto it = g_engines.find(sessionId);
+    if (it == g_engines.end()) return;
+    it->second->Stop();
+    g_engines.erase(it);
+    NotifySessionStateChanged(sessionId);
+}
+
+// Stopping an engine finalises its recorders, so this is also what makes sure
+// no recording is left without its header when FastRoute quits.
+void StopAllSessions()
+{
+    for (auto& kv : g_engines) kv.second->Stop();
+    g_engines.clear();
+}
+
+bool SessionStatus(int sessionId, Engine::Status* st)
+{
+    auto it = g_engines.find(sessionId);
+    if (it == g_engines.end()) return false;
+    it->second->GetStatus(st);
+    return true;
+}
+
+void ApplyLiveEditQuiet(int sessionId)
+{
+    auto it = g_engines.find(sessionId);
+    Session* s = g_store.ById(sessionId);
+    if (it == g_engines.end() || !s) return;
+
+    std::wstring err;
+    bool intact = true;
+    if (it->second->ApplySession(*s, &err, &intact)) return;
+
+    if (!intact) StopSession(sessionId);
+    LogError(err.empty() ? L"A change could not be applied to a running session."
+                         : err);
+}
+
+bool PerformBlockAction(int sessionId, int blockIndex, int action)
+{
+    auto it = g_engines.find(sessionId);
+    if (it == g_engines.end()) return false;
+    return it->second->PerformAction(blockIndex, action);
+}
+
+bool ApplyLiveEdit(NSWindow* owner, int sessionId)
+{
+    auto it = g_engines.find(sessionId);
+    Session* s = g_store.ById(sessionId);
+    if (it == g_engines.end() || !s) return true;      // not running, nothing to push
+
+    std::wstring err;
+    bool intact = true;
+    if (it->second->ApplySession(*s, &err, &intact)) return true;
+
+    // If the rebuild failed before touching anything, the session is still
+    // playing the previous graph; otherwise it is in no fit state to continue.
+    if (!intact) StopSession(sessionId);
+    ErrorBox((__bridge WindowHandle)owner,
+             err.empty() ? L"The change could not be applied." : err);
+    return false;
+}
+
+void RunStartupSessions()
+{
+    for (const Session& s : g_store.sessions)
+    {
+        if (!s.autoRun) continue;
+
+        std::unique_ptr<Engine> e(new Engine());
+        std::wstring err;
+        if (!e->Start(s, &err))
+        {
+            // No box: FastRoute can easily come up before the application a
+            // session captures, and a dialog to dismiss at every login is the
+            // wrong way to say so. It goes to the log, under Help.
+            LogError(FormatW(L"%s is set to run at startup but did not: %s",
+                             s.name.c_str(),
+                             err.empty() ? L"it could not be started." : err.c_str()));
+            continue;
+        }
+        g_engines[s.id] = std::move(e);
+    }
+    RefreshMainList();
+    // These started without going through NotifySessionStateChanged, and a
+    // block action's hotkey is only registered while its session runs - so
+    // without this a session that runs at startup would have none of its
+    // action keys until it was next stopped and started.
+    RefreshItemHotkeys();
+}
+
+void NotifySessionStateChanged(int sessionId)
+{
+    RefreshMainList();
+    RefreshSessionWindow(sessionId);
+    // A block action's hotkey is only registered while its session runs, so
+    // the table has to be rebuilt when that changes.
+    RefreshItemHotkeys();
+    TrayUpdateTip();
+}
+
+bool SaveStore(NSWindow* owner)
+{
+    std::wstring err;
+    const bool ok = g_store.Save(&err);
+    if (!ok)
+    {
+        if (err.empty()) err = L"The sessions could not be saved.";
+        if (owner) ErrorBox((__bridge WindowHandle)owner, err);
+        else       LogError(err);
+    }
+    // The document decides which global hotkeys exist, so every change to it
+    // rebuilds them. A binding then never points at a block that has moved.
+    RefreshItemHotkeys();
+    return ok;
+}

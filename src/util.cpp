@@ -1,6 +1,7 @@
 #include "util.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
 #include <xlocale.h>
 #include <time.h>
@@ -95,6 +96,14 @@ bool PortableMode()
 std::wstring ConfigDir()
 {
     static std::wstring dir;
+    // FASTROUTE_CONFIG_DIR overrides both, for testing a build without
+    // touching the real document. NSHomeDirectory() reads the password
+    // database rather than $HOME, so pointing HOME elsewhere is not enough.
+    if (dir.empty())
+    {
+        const char* env = getenv("FASTROUTE_CONFIG_DIR");
+        if (env && *env) { dir = Wide(env); MakeDirs(dir); }
+    }
     if (dir.empty()) dir = PortableMode() ? ExeDir() : AppDataDir();
     return dir;
 }
