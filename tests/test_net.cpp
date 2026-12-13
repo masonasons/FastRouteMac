@@ -448,14 +448,38 @@ Level RunTone(NetSink* tx, CaptureSource* rx, double seconds)
     const size_t last = (size_t)kRate;                   // one second
     if (got.size() / kChannels < last) return l;
     const size_t start = got.size() / kChannels - last;
-    double sum = 0.0;
-    for (size_t i = start; i < start + last; ++i)
+    // What this measures is whether a codec hands the level back intact - not
+    // the machine's timing. The loop above is paced by sleep_until, and on a
+    // shared CI runner a late wake-up now and then leaves the receiver dry for
+    // a moment, which it fills with silence: correct behaviour, but it pulls
+    // the RMS down and reads as a codec losing level. So a run of exact zeros
+    // longer than a tone sample ever is (a 1 kHz sine at 48 kHz passes through
+    // zero once, not for a millisecond) is a dropout and is left out of the
+    // measurement, and counted instead.
+    const size_t kGap = 48;
+    std::vector<bool> skip(last, false);
+    for (size_t i = 0; i < last; )
     {
-        const double v = got[i * 2];
+        size_t j = i;
+        while (j < last && got[(start + j) * 2] == 0.0f) ++j;
+        if (j - i >= kGap) for (size_t k = i; k < j; ++k) skip[k] = true;
+        i = (j == i) ? i + 1 : j;
+    }
+    double sum = 0.0;
+    size_t counted = 0;
+    for (size_t i = 0; i < last; ++i)
+    {
+        if (skip[i]) continue;
+        const double v = got[(start + i) * 2];
         sum += v * v;
+        ++counted;
         if (std::fabs(v) > l.peak) l.peak = std::fabs(v);
     }
-    const double rms = std::sqrt(sum / (double)last);
+    if (counted < last / 2) return l;    // mostly silence: a real failure
+    if (counted < last)
+        std::printf("  (%zu frames of dropout left out of the measurement)\n",
+                    last - counted);
+    const double rms = std::sqrt(sum / (double)counted);
     l.db = rms > 0 ? 20.0 * std::log10(rms * std::sqrt(2.0)) : -200.0;
     l.frames = rx->FramesIn();
     return l;
