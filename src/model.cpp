@@ -202,9 +202,17 @@ std::wstring PitchText(int semitones, int cents)
                    whole == 1 ? L"" : L"s", part);
 }
 
+// The format's short name as the library shows it. The model does not include
+// the plugin headers, so this mirrors PlugFormatName; 2 is the macOS build's
+// Audio Units.
+static const wchar_t* PlugFormatText(int format)
+{
+    return format == 1 ? L"VST3" : format == 2 ? L"AU" : L"CLAP";
+}
+
 std::wstring PluginEntry::Label() const
 {
-    return FormatW(L"%s (%s)", name.c_str(), format == 1 ? L"VST3" : L"CLAP");
+    return FormatW(L"%s (%s)", name.c_str(), PlugFormatText(format));
 }
 
 double AutoMakeupDb(double threshDb, double ratio)
@@ -236,7 +244,7 @@ std::wstring Block::TypeName() const
     // A plugin block is named after its plugin. "Plugin" in the list would be
     // true and useless, and a session with three of them unreadable.
     if (typeId == BT_FX_PLUGIN && !plugName.empty())
-        return FormatW(L"%s (%s)", plugName.c_str(), plugFormat == 1 ? L"VST3" : L"CLAP");
+        return FormatW(L"%s (%s)", plugName.c_str(), PlugFormatText(plugFormat));
     const BlockType* t = FindBlockType(typeId);
     return t ? t->name : typeId;
 }
@@ -577,7 +585,7 @@ std::wstring Block::ParamSummary() const
         if (plugPath.empty()) return L"no plugin chosen";
         std::wstring who = plugName.empty() ? std::wstring(L"(unnamed)") : plugName;
         return FormatW(L"%s (%s), %zu settings stored", who.c_str(),
-                       plugFormat == 1 ? L"VST3" : L"CLAP", plugParams.size());
+                       PlugFormatText(plugFormat), plugParams.size());
     }
     if (typeId == BT_OUT_RECORDER)
     {

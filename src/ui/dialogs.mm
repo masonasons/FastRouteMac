@@ -1088,9 +1088,14 @@ static std::vector<PluginDesc> ScanFolder(const std::wstring& folder)
 static std::vector<PluginEntry> ScanFolders(const std::vector<std::wstring>& paths)
 {
     std::vector<PluginEntry> found;
-    for (const std::wstring& p : paths)
+    // Audio Units are registered with the system rather than kept in a folder,
+    // so every scan includes them, folders or none. Listing them loads nothing.
+    std::vector<std::vector<PluginDesc>> lists;
+    for (const std::wstring& p : paths) lists.push_back(ScanFolder(p));
+    lists.push_back(ScanAudioUnits());
+    for (const std::vector<PluginDesc>& list : lists)
     {
-        for (const PluginDesc& d : ScanFolder(p))
+        for (const PluginDesc& d : list)
         {
             // The same plugin can sit in two folders that both got added.
             bool known = false;
@@ -1099,7 +1104,9 @@ static std::vector<PluginEntry> ScanFolders(const std::vector<std::wstring>& pat
             if (known) continue;
 
             PluginEntry e;
-            e.format = d.format == PlugFormat::Vst3 ? 1 : 0;
+            // The format's own number: a two-way test here would make every
+            // Audio Unit a CLAP plugin.
+            e.format = (int)d.format;
             e.path = d.path;
             e.uid = d.uid;
             e.name = d.name;
@@ -1220,16 +1227,12 @@ void ShowSettingsDialog(NSWindow* parent)
     };
     void (^startScan)(void) = ^{
         const std::vector<std::wstring> scanPaths = ListPaths(plugList);
-        if (scanPaths.empty())
-        {
-            setFound(@"There are no folders to scan. Add one first.");
-            Focus(wd, addBtn);
-            return;
-        }
         scan.scanning = YES;
         enablePluginButtons(NO);
-        setFound(NS(FormatW(L"Scanning %zu folder%s...", scanPaths.size(),
-                            scanPaths.size() == 1 ? L"" : L"s")));
+        setFound(scanPaths.empty()
+                     ? @"Scanning Audio Units..."
+                     : NS(FormatW(L"Scanning %zu folder%s and Audio Units...",
+                                  scanPaths.size(), scanPaths.size() == 1 ? L"" : L"s")));
 
         std::thread([scan, scanPaths, setFound, enablePluginButtons, plugList, wd]() {
             auto result = std::make_shared<std::vector<PluginEntry>>(ScanFolders(scanPaths));

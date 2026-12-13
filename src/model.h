@@ -579,7 +579,7 @@ struct Block
     // identifier alone is not enough - two copies of the same plugin can be
     // installed - and the path alone is not either, because one module often
     // holds several plugins.
-    int          plugFormat = 0;   // 0 CLAP, 1 VST3, matching PlugFormat
+    int          plugFormat = 0;   // 0 CLAP, 1 VST3, 2 AU, matching PlugFormat
     std::wstring plugPath;
     std::wstring plugUid;
     std::wstring plugName;         // remembered so a missing plugin can be named
@@ -784,7 +784,7 @@ private:
 // found without loading anything.
 struct PluginEntry
 {
-    int          format = 0;       // 0 CLAP, 1 VST3
+    int          format = 0;       // 0 CLAP, 1 VST3, 2 AU (PlugFormat)
     std::wstring path;
     std::wstring uid;
     std::wstring name;
