@@ -13,3 +13,4 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+fr_test(test_plugins test_plugins.cpp)

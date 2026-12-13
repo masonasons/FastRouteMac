@@ -1,6 +1,8 @@
 #include "plugins.h"
 #include "../util.h"
 
+#import <Cocoa/Cocoa.h>
+
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
@@ -10,8 +12,10 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -32,22 +36,55 @@
 // A plugin is two halves that may or may not be the same object: a component,
 // which processes audio, and a controller, which owns the parameters and the
 // editor. Keeping them talking to each other is the host's job too.
+//
+// On macOS a .vst3 is always a bundle, loaded through CFBundle, and the module
+// has to be handed its own bundle through bundleEntry before anything else is
+// asked of it (the Windows InitDll took no arguments). The editor is an
+// NSView. Strings are UTF-16 as on Windows, but wchar_t is not, so they are
+// converted rather than cast.
 // ---------------------------------------------------------------------------
 
 using namespace Steinberg;
 
 namespace {
 
+// Steinberg's TChar is UTF-16. On Windows that is wchar_t and a cast was
+// enough; here wchar_t is UTF-32, so surrogate pairs are put back together.
 std::wstring FromUtf16(const Vst::TChar* s)
 {
-    // Steinberg's TChar is UTF-16, the same as wchar_t on Windows.
-    return s ? std::wstring(reinterpret_cast<const wchar_t*>(s)) : std::wstring();
+    std::wstring out;
+    if (!s) return out;
+    for (; *s; ++s)
+    {
+        uint32_t c = (uint16_t)*s;
+        if (c >= 0xD800 && c < 0xDC00 && s[1] >= 0xDC00 && s[1] < 0xE000)
+        {
+            c = 0x10000 + ((c - 0xD800) << 10) + ((uint16_t)s[1] - 0xDC00);
+            ++s;
+        }
+        out += (wchar_t)c;
+    }
+    return out;
 }
 
 void ToUtf16(const std::wstring& in, Vst::TChar* out, int max)
 {
-    int n = (int)(std::min)((size_t)(max - 1), in.size());
-    for (int i = 0; i < n; ++i) out[i] = (Vst::TChar)in[(size_t)i];
+    int n = 0;
+    for (wchar_t wc : in)
+    {
+        const uint32_t c = (uint32_t)wc;
+        if (c >= 0x10000)
+        {
+            if (n + 2 > max - 1) break;
+            out[n++] = (Vst::TChar)(0xD800 + ((c - 0x10000) >> 10));
+            out[n++] = (Vst::TChar)(0xDC00 + ((c - 0x10000) & 0x3FF));
+        }
+        else
+        {
+            if (n + 1 > max - 1) break;
+            out[n++] = (Vst::TChar)c;
+        }
+    }
     out[n] = 0;
 }
 
@@ -78,38 +115,16 @@ bool TuidFromHex(const std::wstring& hex, TUID uid)
     return true;
 }
 
-// A .vst3 on Windows is either a plain DLL or a bundle folder that contains
-// one. Both are in the wild, so both are tried.
-std::wstring ModuleBinary(const std::wstring& path)
-{
-    DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) return L"";
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return path;
-
-    std::wstring leaf = path;
-    size_t slash = leaf.find_last_of(L'\\');
-    if (slash != std::wstring::npos) leaf = leaf.substr(slash + 1);
-
-    const wchar_t* arches[] = { L"x86_64-win", L"Windows", L"x86_64" };
-    for (const wchar_t* a : arches)
-    {
-        std::wstring cand = path + L"\\Contents\\" + a + L"\\" + leaf;
-        DWORD at = GetFileAttributesW(cand.c_str());
-        if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY))
-            return cand;
-    }
-    return L"";
-}
-
 // --- the loaded module -----------------------------------------------------
-typedef bool (PLUGIN_API* PFN_InitDll)();
-typedef bool (PLUGIN_API* PFN_ExitDll)();
+typedef bool (*PFN_BundleEntry)(CFBundleRef);
+typedef bool (*PFN_BundleExit)();
 typedef IPluginFactory* (PLUGIN_API* PFN_GetFactory)();
 
 struct Module
 {
-    HMODULE dll = nullptr;
+    CFBundleRef bundle = nullptr;
     IPluginFactory* factory = nullptr;
+    PFN_BundleExit exit = nullptr;
     std::wstring path;
     int refs = 0;
 };
@@ -117,49 +132,71 @@ struct Module
 std::mutex g_modLock;
 std::vector<Module*> g_modules;
 
+std::wstring CfErrorText(CFErrorRef e)
+{
+    if (!e) return std::wstring();
+    CFStringRef s = CFErrorCopyDescription(e);
+    std::wstring out = s ? Wide([(__bridge NSString*)s UTF8String]) : std::wstring();
+    if (s) CFRelease(s);
+    return out;
+}
+
 Module* AcquireModule(const std::wstring& path, std::wstring* err)
 {
     std::lock_guard<std::mutex> g(g_modLock);
     for (Module* m : g_modules)
-        if (IEquals(m->path, path)) { ++m->refs; return m; }
+        if (m->path == path) { ++m->refs; return m; }
 
-    std::wstring binary = ModuleBinary(path);
-    if (binary.empty())
+    const std::string u8 = Utf8(path);
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        nullptr, (const UInt8*)u8.data(), (CFIndex)u8.size(), true);
+    CFBundleRef bundle = url ? CFBundleCreate(nullptr, url) : nullptr;
+    if (url) CFRelease(url);
+    if (!bundle)
     {
-        if (err) *err = FormatW(L"%s does not contain a 64 bit Windows plugin.",
-                                path.c_str());
+        if (err) *err = FormatW(L"%s is not a plugin bundle.", path.c_str());
         return nullptr;
     }
 
-    HMODULE dll = LoadLibraryExW(binary.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!dll)
+    CFErrorRef cfErr = nullptr;
+    if (!CFBundleLoadExecutableAndReturnError(bundle, &cfErr))
     {
-        if (err) *err = FormatW(L"%s could not be loaded. %s", binary.c_str(),
-                                HrText(HRESULT_FROM_WIN32(GetLastError())).c_str());
+        // Usually architecture: an Intel-only plugin under Apple silicon,
+        // which CFBundle's own description says in so many words.
+        std::wstring why = CfErrorText(cfErr);
+        if (cfErr) CFRelease(cfErr);
+        CFRelease(bundle);
+        if (err) *err = FormatW(L"%s could not be loaded. %s", path.c_str(), why.c_str());
         return nullptr;
     }
 
-    auto init = (PFN_InitDll)GetProcAddress(dll, "InitDll");
-    if (init && !init())
+    // bundleEntry is required on macOS, and must come before the factory is
+    // asked for: it is where the module learns which bundle it is, and so
+    // where its resources are.
+    auto entry = (PFN_BundleEntry)CFBundleGetFunctionPointerForName(bundle, CFSTR("bundleEntry"));
+    auto exit  = (PFN_BundleExit)CFBundleGetFunctionPointerForName(bundle, CFSTR("bundleExit"));
+    if (entry && !entry(bundle))
     {
-        FreeLibrary(dll);
-        if (err) *err = FormatW(L"%s refused to initialise.", binary.c_str());
+        CFRelease(bundle);
+        if (err) *err = FormatW(L"%s refused to initialise.", path.c_str());
         return nullptr;
     }
 
-    auto getFactory = (PFN_GetFactory)GetProcAddress(dll, "GetPluginFactory");
+    auto getFactory = (PFN_GetFactory)CFBundleGetFunctionPointerForName(bundle, CFSTR("GetPluginFactory"));
     IPluginFactory* factory = getFactory ? getFactory() : nullptr;
     if (!factory)
     {
-        FreeLibrary(dll);
+        if (entry && exit) exit();
+        CFRelease(bundle);
         if (err) *err = FormatW(L"%s is not a VST3 plugin: it has no plugin factory.",
                                 path.c_str());
         return nullptr;
     }
 
     Module* m = new Module();
-    m->dll = dll;
+    m->bundle = bundle;
     m->factory = factory;
+    m->exit = entry ? exit : nullptr;
     m->path = path;
     m->refs = 1;
     g_modules.push_back(m);
@@ -175,9 +212,13 @@ void ReleaseModule(Module* m)
     for (size_t i = g_modules.size(); i-- > 0; )
         if (g_modules[i] == m) g_modules.erase(g_modules.begin() + (ptrdiff_t)i);
     if (m->factory) m->factory->release();
-    // ExitDll is deliberately not called and the library is not freed. See the
-    // same decision in the CLAP host: unmapping a plugin's code underneath its
-    // own worker threads is not worth the address space it recovers.
+    // bundleExit balances bundleEntry, as the format requires; the SDK's own
+    // module code counts the pairs, so a later load calls bundleEntry again
+    // and is welcome. What is deliberately not done is unloading the code
+    // (the bundle reference is kept): see the same decision in the CLAP host.
+    // Unmapping a plugin's code underneath its own worker threads is not worth
+    // the address space it recovers.
+    if (m->exit) m->exit();
     delete m;
 }
 
@@ -194,7 +235,7 @@ void ReleaseModule(Module* m)
 // One parameter's worth of changes for a single process call. FastRoute only
 // ever sets a value outright, so every queue holds exactly one point at
 // sample 0 - there is no automation curve to describe.
-class ParamQueue : public Vst::IParamValueQueue
+class ParamQueue final : public Vst::IParamValueQueue
 {
 public:
     Vst::ParamID id = 0;
@@ -226,7 +267,7 @@ public:
     }
 };
 
-class ParamChanges : public Vst::IParameterChanges
+class ParamChanges final : public Vst::IParameterChanges
 {
 public:
     std::vector<ParamQueue> queues;
@@ -251,6 +292,9 @@ public:
     {
         for (size_t i = 0; i < queues.size(); ++i)
             if (queues[i].id == id) { index = (int32)i; return &queues[i]; }
+        // Never beyond what was reserved: this is filled on the audio thread,
+        // which must not allocate.
+        if (queues.size() >= queues.capacity()) { index = -1; return nullptr; }
         ParamQueue q;
         q.id = id;
         queues.push_back(q);
@@ -262,7 +306,7 @@ public:
 // Somewhere for the plugin to put parameter changes it makes itself. What it
 // says is read back when the editor closes, so this only has to accept them
 // without complaint.
-class EmptyChanges : public Vst::IParameterChanges
+class EmptyChanges final : public Vst::IParameterChanges
 {
 public:
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
@@ -288,6 +332,10 @@ private:
 
 class Vst3Instance;
 
+// The most parameter changes one process call carries; the rest wait for the
+// next. Reserved up front so the audio thread never allocates.
+const size_t kMaxChanges = 512;
+
 // Where the plugin reports its own parameter edits, from its editor.
 class ComponentHandler : public Vst::IComponentHandler
 {
@@ -310,11 +358,12 @@ public:
     tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
 };
 
-// The plugin's editor asking to be resized.
+// The plugin's editor asking to be resized. The window the view sits in is
+// resized around the size it asks for, and then the view is told.
 class PlugFrame : public IPlugFrame
 {
 public:
-    HWND host = nullptr;
+    __weak NSView* host = nil;
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
     {
@@ -329,13 +378,12 @@ public:
     tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* rect) override
     {
         if (!view || !rect) return kInvalidArgument;
-        if (host)
+        NSView* h = host;
+        if (h)
         {
-            RECT want{ 0, 0, rect->getWidth(), rect->getHeight() };
-            AdjustWindowRectEx(&want, (DWORD)GetWindowLongPtrW(host, GWL_STYLE), FALSE,
-                               (DWORD)GetWindowLongPtrW(host, GWL_EXSTYLE));
-            SetWindowPos(host, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            const NSSize sz = NSMakeSize(rect->getWidth(), rect->getHeight());
+            if (h.window) [h.window setContentSize:sz];
+            [h setFrameSize:sz];
         }
         view->onSize(rect);
         return kResultOk;
@@ -344,7 +392,7 @@ public:
 
 // A minimal attribute list and message, which plugins whose two halves talk to
 // each other need in order to be connected at all.
-class AttributeList : public Vst::IAttributeList
+class AttributeList final : public Vst::IAttributeList
 {
 public:
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override
@@ -367,7 +415,7 @@ public:
     tresult PLUGIN_API getBinary(AttrID, const void*&, uint32&) override { return kResultFalse; }
 };
 
-class Message : public Vst::IMessage
+class Message final : public Vst::IMessage
 {
 public:
     Message() : m_refs(1) {}
@@ -560,6 +608,9 @@ public:
         m_right.assign((size_t)maxBlock, 0.0f);
         m_outLeft.assign((size_t)maxBlock, 0.0f);
         m_outRight.assign((size_t)maxBlock, 0.0f);
+        m_changes.queues.reserve(kMaxChanges);
+        m_context = Vst::ProcessContext{};
+        m_position = 0;
         m_latencyFrames = (int)m_processor->getLatencySamples();
         return true;
     }
@@ -586,19 +637,29 @@ public:
     {
         if (!m_processing || m_left.empty()) return;
 
-        // Whatever the editor or a dialog has changed since the last call.
-        ParamChanges changes;
+        // Whatever the editor or a dialog has changed since the last call. The
+        // queue list was reserved in Start, so nothing here allocates, and the
+        // lock is only tried: if the main thread is mid-edit, the changes go
+        // with the next call instead of the audio thread waiting for them.
+        ParamChanges& changes = m_changes;
+        changes.queues.clear();
+        if (m_pendingLock.try_lock())
         {
-            std::lock_guard<std::mutex> g(m_pendingLock);
+            size_t taken = 0;
             for (const auto& kv : m_pending)
             {
                 int32 idx = 0;
                 Vst::IParamValueQueue* q = changes.addParameterData((Vst::ParamID)kv.first, idx);
-                (void)q;
-                changes.queues.back().value = kv.second;
+                if (!q) break;
+                static_cast<ParamQueue*>(q)->value = kv.second;
+                ++taken;
             }
-            m_pending.clear();
+            m_pending.erase(m_pending.begin(), m_pending.begin() + (ptrdiff_t)taken);
+            m_pendingLock.unlock();
         }
+
+        m_context.sampleRate = (double)m_rate;
+        m_context.state = 0;
 
         size_t done = 0;
         while (done < frames)
@@ -635,7 +696,11 @@ public:
             data.outputParameterChanges = &m_outChanges;
             data.inputEvents = nullptr;
             data.outputEvents = nullptr;
-            data.processContext = nullptr;
+            // A context with only the sample rate and position in it. Null is
+            // allowed, but more than one Mac plugin reads it without looking.
+            m_context.projectTimeSamples = m_position;
+            m_context.continousTimeSamples = m_position;
+            data.processContext = &m_context;
 
             if (m_processor->process(data) == kResultOk)
             {
@@ -648,6 +713,7 @@ public:
             // Parameter changes are delivered once, with the first chunk.
             changes.queues.clear();
             done += n;
+            m_position += (Vst::TSamples)n;
         }
     }
 
@@ -692,7 +758,7 @@ public:
 
     bool HasEditor() const override { return m_controller != nullptr; }
 
-    bool OpenEditor(HWND parent, int* width, int* height, std::wstring* err) override
+    bool OpenEditor(WindowHandle parent, int* width, int* height, std::wstring* err) override
     {
         if (!m_controller) { if (err) *err = L"This plugin has no editor."; return false; }
         if (m_view) return true;
@@ -703,17 +769,19 @@ public:
             if (err) *err = L"This plugin has no editor.";
             return false;
         }
-        if (m_view->isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue)
+        if (m_view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue)
         {
             m_view->release();
             m_view = nullptr;
-            if (err) *err = L"This plugin's editor cannot be shown on Windows.";
+            if (err) *err = L"This plugin's editor cannot be shown on macOS.";
             return false;
         }
 
-        m_frame.host = parent;
+        // The frame is set before attaching: plenty of editors ask to be
+        // resized from inside attached(), and need somewhere to ask.
+        m_frame.host = (__bridge NSView*)parent;
         m_view->setFrame(&m_frame);
-        if (m_view->attached(parent, kPlatformTypeHWND) != kResultOk)
+        if (m_view->attached(parent, kPlatformTypeNSView) != kResultOk)
         {
             m_view->setFrame(nullptr);
             m_view->release();
@@ -738,7 +806,7 @@ public:
         m_view->setFrame(nullptr);
         m_view->release();
         m_view = nullptr;
-        m_frame.host = nullptr;
+        m_frame.host = nil;
     }
 
     bool EditorSize(int* width, int* height) override
@@ -831,6 +899,9 @@ private:
     ComponentHandler m_handler;
     PlugFrame m_frame;
     EmptyChanges m_outChanges;
+    ParamChanges m_changes;          // reused by every process call
+    Vst::ProcessContext m_context{};
+    Vst::TSamples m_position = 0;
 
     std::vector<PlugParam> m_paramList;
     std::vector<std::pair<unsigned long long, double>> m_pending;
@@ -864,9 +935,8 @@ std::vector<PluginDesc> ScanVst3Module(const std::wstring& path)
     PFactoryInfo fi{};
     if (m->factory->getFactoryInfo(&fi) == kResultOk)
     {
-        wchar_t wide[PFactoryInfo::kNameSize] = { 0 };
-        MultiByteToWideChar(CP_UTF8, 0, fi.vendor, -1, wide, PFactoryInfo::kNameSize);
-        vendor = wide;
+        fi.vendor[PFactoryInfo::kNameSize - 1] = 0;
+        vendor = Wide(fi.vendor);
     }
 
     // Instruments and effects share one category in VST3 - both are an "Audio
@@ -901,9 +971,8 @@ std::vector<PluginDesc> ScanVst3Module(const std::wstring& path)
         pd.format = PlugFormat::Vst3;
         pd.path = path;
         pd.uid = HexOfTuid(ci.cid);
-        wchar_t wide[PClassInfo::kNameSize] = { 0 };
-        MultiByteToWideChar(CP_UTF8, 0, ci.name, -1, wide, PClassInfo::kNameSize);
-        pd.name = wide;
+        ci.name[PClassInfo::kNameSize - 1] = 0;
+        pd.name = Wide(ci.name);
         pd.vendor = vendor;
         if (pd.name.empty()) pd.name = pd.uid;
         out.push_back(pd);

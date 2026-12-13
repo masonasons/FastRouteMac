@@ -45,8 +45,9 @@ set(AREA_taps      src/audio/taps.mm src/audio/foreground.mm)
 set(AREA_media     src/audio/stream.mm src/audio/recorder.cpp src/audio/encoders.mm
                    src/audio/oggout.cpp)
 set(AREA_net       src/audio/net.cpp src/updater.cpp)
-set(AREA_plugins   src/plugins/clap_host.mm src/plugins/vst3_host.mm src/plugins/scan.cpp)
-set(FASTROUTE_PENDING coreaudio taps media net plugins)
+set(AREA_plugins   src/plugins/clap_host.mm src/plugins/vst3_host.mm src/plugins/scan.cpp
+                   src/plugins/au_host.mm)
+set(FASTROUTE_PENDING coreaudio taps media net)
 
 set(CORE_SOURCES
     src/util.cpp
@@ -89,6 +90,7 @@ target_link_libraries(fastroute_core PUBLIC
     vorbis vorbisfile vorbisenc ogg opus opusfile
     curl
     "-framework CoreAudio" "-framework AudioToolbox" "-framework AudioUnit"
+    "-framework CoreAudioKit"
     "-framework CoreFoundation" "-framework Foundation" "-framework AppKit"
     "-framework Carbon" "-framework ApplicationServices")
 
