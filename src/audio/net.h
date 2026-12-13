@@ -29,9 +29,18 @@
 
 namespace net {
 
-// Winsock, reference counted. Every socket holds one for its lifetime.
+// Winsock, reference counted. Every socket holds one for its lifetime. On
+// macOS there is nothing to start, and both do nothing.
 bool Startup(std::wstring* err);
 void Shutdown();
+
+// For the offline harnesses: every packet stays on this machine. A send to any
+// address outside 127.0.0.0/8 fails as though the network were not there, and
+// no group can be joined - so a harness that starts a sender (which beacons on
+// a group) or a receiver (whose listener joins one and broadcasts VBAN pings)
+// puts nothing on the LAN, and macOS has no reason to ask about local network
+// access. Never set by the application.
+void SetLoopbackOnly(bool on);
 
 // ---------------------------------------------------------------------------
 // Addresses

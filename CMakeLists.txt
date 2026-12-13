@@ -47,7 +47,7 @@ set(AREA_media     src/audio/stream.mm src/audio/recorder.cpp src/audio/encoders
 set(AREA_net       src/audio/net.cpp src/updater.cpp)
 set(AREA_plugins   src/plugins/clap_host.mm src/plugins/vst3_host.mm src/plugins/scan.cpp
                    src/plugins/au_host.mm)
-set(FASTROUTE_PENDING media net)
+set(FASTROUTE_PENDING media)
 
 set(CORE_SOURCES
     src/util.cpp
