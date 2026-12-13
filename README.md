@@ -1,0 +1,198 @@
+# FastRoute for Mac
+
+Per-session audio routing for macOS, with a plain AppKit interface built for
+VoiceOver and the keyboard.
+
+This is the macOS build of [FastRoute](https://github.com/masonasons/FastRoute).
+It has every feature of the Windows build, and the two read and write the same
+documents: a session exported on one imports on the other, hotkeys included.
+
+A **session** is a pipeline of **blocks**. You build it from the blocks library,
+reorder it, and run it. Every window is made of standard AppKit controls, every
+control is labelled, every slider says what it is set to ("250 Hz", "hard
+left", "-6 dB") rather than where its thumb is, and every command is on the
+menu bar and on a key.
+
+## Licence
+
+GPL version 3. See [LICENSE](LICENSE). The Windows build is GPLv3 because of the
+ASIO SDK; this build does not use ASIO but keeps the licence, since most of its
+code is shared with that one. Everything it links is GPL-compatible: see
+`docs/Third-party notices.txt`.
+
+## Requirements
+
+macOS 14.2 or later. Application and System Audio capture use Core Audio
+process taps, which arrived in 14.2. The build is universal (Apple silicon and
+Intel).
+
+## Building
+
+Xcode (or the Command Line Tools), CMake 3.20 or later and Ninja.
+
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    ninja -C build
+    ctest --test-dir build --output-on-failure
+
+The application is `build/FastRoute.app`, signed ad hoc with the hardened
+runtime. Pass `-DFASTROUTE_SIGN_IDENTITY="Developer ID Application: ..."` to sign
+it for distribution. `./dist.sh` builds and zips the app with the documentation
+into `dist/`.
+
+Dependencies are fetched at configure time and pinned, exactly as in the
+Windows build, plus LAME for MP3 recording (macOS decodes MP3 but has never
+shipped an encoder).
+
+## Permissions
+
+macOS asks once for each of these, the first time a session needs it. The
+answers can be changed in System Settings, Privacy & Security.
+
+| What | Asked when | For |
+|------|------------|-----|
+| Microphone | a session first opens an input device or audio interface input | Input Device, Audio Interface Input |
+| Screen & System Audio Recording (system audio only) | a session first captures an application or the system | Application, System Audio |
+| Local Network | a Net Send or Net Receive block first runs | the network blocks, discovery |
+
+## Blocks
+
+The same blocks as the Windows build, with the same parameters. See the
+Windows README for the full table and for how each effect behaves: the effects,
+the recorder, the network blocks and the engine are the same code.
+
+What differs is how the platform-specific ones are done:
+
+* **Application** captures one or more programs by their executable's name -
+  `Safari`, `Google Chrome`, `Discord` - the way the Windows build names
+  `chrome.exe`. A program is captured with everything it started *and* the
+  helper processes it is responsible for: Safari and every Chromium or Electron
+  application play their sound from helper processes that launchd starts, not
+  the application, so following the parent chain alone would capture silence.
+  The "whatever is in front" modes follow NSWorkspace and ignore the Dock,
+  Spotlight, Notification Centre, Control Centre and FastRoute itself.
+* **System Audio** captures everything playing on an output device, leaving out
+  the applications you name - and always FastRoute itself. Because a Core Audio
+  tap is told which processes to leave out, it is one capture whether or not
+  anything is excluded, an application joins or leaves the exclusions as it
+  starts and stops, and a session can capture a device and play back to it
+  without feeding back. (Windows has to refuse that.)
+* **Audio Interface Input** and **Audio Interface Output** are the Windows
+  build's ASIO blocks, under the same type ids so documents carry across. A
+  Mac has no ASIO because Core Audio already is what ASIO provides: a block
+  names a device, which two of its channels are left and right, and the
+  device's buffer size and sample rate. An input and an output on one device
+  share one I/O callback, so they are sample-locked. Audio MIDI Setup is a
+  button away for the rest (clock source, aggregates).
+* **External effects** are CLAP, VST3 *and Audio Units*. Audio Units are found
+  by every scan with no folder to add; CLAP and VST3 are looked for in the
+  folders listed in Settings (`/Library/Audio/Plug-Ins/CLAP` and `VST3`, and
+  the same under your home folder, by default).
+* **Recorder** writes WAV and FLAC itself (libFLAC), MP3 with LAME, AAC in an
+  M4A with AudioToolbox, and Ogg Vorbis and Opus with the Xiph libraries. All
+  six are always available. The rate, depth and bitrate lists are what each
+  encoder really accepts on this machine.
+* **Stream URL** fetches with libcurl and decodes Ogg Vorbis and Opus with the
+  Xiph libraries and everything else (MP3, AAC, FLAC, M4A) with AudioToolbox,
+  choosing by the stream's first bytes.
+* **Net Send / Net Receive** speak the same wire formats as Windows, byte for
+  byte, so a Mac and a PC can send to each other, and both speak VBAN.
+
+## Keyboard
+
+The Windows keys, the Mac way: Ctrl becomes Command, Alt becomes Option, Enter
+is Return.
+
+### Sessions window
+
+| Key | Action |
+|-----|--------|
+| Return | Open the selected session |
+| Command-R | Run the selected session, or stop it |
+| Command-N | New session |
+| Command-E | Export the selected session |
+| Command-I | Import a session |
+| Command-H | Hide to the menu bar |
+| Command-comma | Settings |
+| Shift-Command-N | New scheduled event |
+| Shift-Command-O | Open the session's recording folder |
+| F2 | Rename |
+| Delete | Delete |
+| Command-Z | Undo deleting a session |
+| Shift-Command-Z, Command-Y | Redo it |
+| Shift-F10, VO-Shift-M | Context menu, including Run at Startup and Hotkey |
+| Escape | Nothing - see **Quitting** |
+
+### Session window
+
+| Key | Action |
+|-----|--------|
+| Return (library) | Add the selected library block to the end of the session |
+| Return (blocks) | Edit the selected block's parameters |
+| Space | Switch the selected block on or off |
+| Delete | Remove the selected block |
+| Command-Up / Down | Move the selected block |
+| Option-Up / Down | Raise or lower its volume by 5% |
+| Command-X / C / V | Cut, copy, paste below |
+| Shift-Command-V | Paste above |
+| Command-Z, Shift-Command-Z | Undo and redo a removal |
+| Command-R | Run or stop this session |
+| Command-E | Export this session |
+| Shift-Command-O | Open the recording folder |
+| F2 | Name the block |
+| Escape | Close the window |
+
+### Sliders
+
+Up and Page Up raise, Down and Page Down lower, Home and End go to the ends.
+VoiceOver's own increment and decrement do the same. Every slider reads its
+value in the words beside it. **Command-Shift-A** is Apply in every block's
+dialog.
+
+## Hiding to the menu bar
+
+**Command-H** puts FastRoute in the menu bar: every window goes, the Dock icon
+goes, and sessions keep running. The menu bar item says how many are running
+and offers Show, Settings and Quit. **Shift-Option-Command-R** brings it back
+and hides it again, from anywhere. That is not the Windows default of Ctrl+Alt+R,
+because Control-Option is VoiceOver's own modifier; change it in Settings.
+Launching FastRoute again also brings back the copy already running - there is
+only ever one.
+
+## Hotkeys
+
+Stored exactly as the Windows build stores them, so documents carry across;
+Control, Option, Shift and Command are the modifiers. Global keys are
+registered with the system and work from any application; window keys only
+while a FastRoute window is in front. Media keys cannot be global hotkeys on
+macOS, and saying so is what the error log does if you try.
+
+## Quitting
+
+Command-Q, closing the main window, or Quit on the menu bar item. Escape does
+not close the main window. Quitting while sessions run asks first, names
+them, and closes any recording properly either way.
+
+## Where settings live
+
+`~/Library/Application Support/FastRoute/sessions.json`. To carry FastRoute
+about, put a `sessions.json` beside `FastRoute.app`: from then on everything is
+kept there, the way the Windows build keeps it beside the exe. A relative
+recording folder is taken relative to wherever the document is kept.
+
+## Updating itself
+
+**Check for Updates** in the FastRoute menu, and how often to check by itself
+in Settings - off by default. The build workflow publishes
+`FastRoute-macOS.zip` to the `latest` release of this repository; an update
+replaces `FastRoute.app` in place once FastRoute has quit, keeps your settings,
+and starts the new copy. FastRoute has to be somewhere it can write to
+(`/Applications` normally is), and not running straight out of a downloaded zip.
+
+## Layout of the source
+
+See [PORTING.md](PORTING.md). In short: `src/model.*`, `src/json.*` and the
+effects, engine and network codecs under `src/audio/` are the Windows code;
+`src/platform/` stands in for `windows.h`; the `.mm` files under `src/audio/`
+and `src/plugins/` are the Core Audio, process tap, AudioToolbox and plugin
+hosting layers; `src/ui/` is the AppKit interface. `tests/` has the offline
+harnesses, which open no device and no window.
