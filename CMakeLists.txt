@@ -106,12 +106,14 @@ option(FASTROUTE_ALLOW_UNRESOLVED "Link with unresolved symbols (port in progres
 
 option(FASTROUTE_APP "Build the application bundle" ON)
 if (FASTROUTE_APP)
-# The readme, changelog and notices go into Resources, where Help > FastRoute
-# Help opens the readme from.
+# The readme, changelog, third party notices and licence go into Resources:
+# Help > FastRoute Help opens the readme from there, and About's Licence and
+# Notices read the other two, so an application copied out of a zip on its own
+# still carries them.
 file(GLOB FASTROUTE_DOCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/docs/*.txt)
 add_executable(FastRoute MACOSX_BUNDLE ${FASTROUTE_UI_SOURCES}
-    resources/FastRoute.icns ${FASTROUTE_DOCS})
-set_source_files_properties(resources/FastRoute.icns ${FASTROUTE_DOCS} PROPERTIES
+    resources/FastRoute.icns ${FASTROUTE_DOCS} LICENSE)
+set_source_files_properties(resources/FastRoute.icns ${FASTROUTE_DOCS} LICENSE PROPERTIES
     MACOSX_PACKAGE_LOCATION Resources)
 file(READ src/version.h _ver)
 string(REGEX MATCH "#define FASTROUTE_VERSION +\"([^\"]+)\"" _m "${_ver}")
@@ -125,7 +127,8 @@ set_target_properties(FastRoute PROPERTIES
     MACOSX_BUNDLE_ICON_FILE "FastRoute.icns")
 target_compile_options(FastRoute PRIVATE -fobjc-arc -Wall -Wno-unused-variable
     -Wno-unused-function)
-target_link_libraries(FastRoute PRIVATE fastroute_core)
+# UniformTypeIdentifiers: the Export and Import panels filter on UTType.
+target_link_libraries(FastRoute PRIVATE fastroute_core "-framework UniformTypeIdentifiers")
 if (FASTROUTE_ALLOW_UNRESOLVED)
     target_link_options(FastRoute PRIVATE -Wl,-undefined,dynamic_lookup)
 endif()
