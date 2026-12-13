@@ -11,8 +11,12 @@
 // library read for themselves (Return, Space, Delete, Shift-F10).
 //
 // The rule every command keeps: the session is looked up by id in g_store each
-// time, never held. A save sorts the sessions, and a modal dialog in between
-// is long enough for anything to have moved.
+// time, never held. A save sorts the sessions, and a question in between - a
+// name, a hotkey - is long enough for anything to have moved. A block's
+// parameters are a window of their own beside this one (OpenBlockParams),
+// which goes on editing its block while this window is used, so nothing here
+// waits for an edit to finish; that window tells this one when it has changed
+// something, through RefreshSessionWindow.
 // ---------------------------------------------------------------------------
 #import <Cocoa/Cocoa.h>
 #include <map>
@@ -827,8 +831,9 @@ static bool LibraryGroupShut(const wchar_t* cat)
     _timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer*) {
         [weakSelf updateStatus];
     }];
-    // Common modes, so the clock keeps going while a parameters dialog is up
-    // over this window - which is exactly when somebody is listening to it.
+    // Common modes, so the clock keeps going while a menu is open or a
+    // question is up over this window - and while a slider in a parameters
+    // window is being held, which is exactly when somebody is listening to it.
     [[NSRunLoop currentRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
@@ -852,6 +857,10 @@ static bool LibraryGroupShut(const wchar_t* cat)
 {
     [_timer invalidate];
     _timer = nil;
+
+    // The block windows belong to this one, and go with it. First, so that a
+    // change still pending in one of them is written before the save below.
+    CloseBlockParams(_sessionId);
 
     // The map holds the only strong reference, and the controller owns the
     // window, which is still in the middle of closing. So the last reference
@@ -939,40 +948,18 @@ static bool LibraryGroupShut(const wchar_t* cat)
 - (IBAction)editBlock:(id)sender
 {
     Session* s = nullptr;
-    int i = -1;
-    Block* pb = [self selectedBlockIn:&s index:&i];
-    if (!pb) return;
+    if (![self selectedBlockIn:&s index:nullptr]) return;
 
-    // Edited as a copy and written back by id and position, so nothing holds
-    // a pointer into the store across the modal dialog.
-    Block edited = *pb;
-    const int sid = _sessionId;
-    NSWindow* w = self.window;
-    __weak FRSessionWindowController* weakSelf = self;
+    // A block that somehow has no uid of its own - or shares one - is given
+    // one now, since the window about to open finds its block by nothing else.
+    AssignBlockUids(*s);
+    Block* b = [self selectedBlockIn:nullptr index:nullptr];
+    if (!b) return;
 
-    // Apply: the same commit closing it would do - saved, pushed into the
-    // running graph, and both windows brought up to date. The dialog is modal
-    // and sits on top of this one, so the list is redrawn behind it and the
-    // selection put back, ready for when it does close.
-    BlockApplyFn apply = [sid, i, w, weakSelf](const Block& b) -> bool {
-        Session* ss = g_store.ById(sid);
-        if (!ss || i < 0 || (size_t)i >= ss->blocks.size()) return false;
-        ss->blocks[(size_t)i] = b;
-        bool ok = SaveStore(w);
-        if (!ApplyLiveEdit(w, sid)) ok = false;
-        RefreshSessionWindow(sid);
-        RefreshMainList();
-        [weakSelf selectBlock:i];
-        return ok;
-    };
-
-    if (!EditBlockParams(w, edited, apply)) return;
-
-    s = g_store.ById(_sessionId);
-    if (!s || (size_t)i >= s->blocks.size()) return;
-    s->blocks[(size_t)i] = edited;
-    [self commit];
-    [self selectBlock:i];
+    // Opens the block's window, or brings it forward if it is already open,
+    // and returns at once: the window applies its own changes as they are
+    // made, so there is nothing to write back here.
+    OpenBlockParams(self.window, _sessionId, b->uid);
 }
 
 // Space in the list, the checkbox, or the Enabled menu item: bypass the block
@@ -1207,6 +1194,9 @@ static bool LibraryGroupShut(const wchar_t* cat)
     }
 
     Block b = g_clip;
+    // A paste is a new block, even when it is the one that was cut: it is not
+    // the block any open parameters window is editing.
+    b.uid = NewBlockUid();
     const int cleared = ClearClashingHotkeys(*s, b);
     const std::wstring name = NameOf(b);
 
@@ -1562,6 +1552,10 @@ void CloseAllSessionWindows()
 
 void RefreshSessionWindow(int sessionId)
 {
+    // Whatever changed may have been a block with its parameters open: gone,
+    // renamed, or switched off by its hotkey.
+    SyncBlockParams(sessionId);
+
     auto it = g_windows.find(sessionId);
     if (it == g_windows.end()) return;
     [it->second refresh];

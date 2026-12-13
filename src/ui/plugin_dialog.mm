@@ -1,5 +1,5 @@
 #include "app.h"
-#include "controls.h"
+#include "ui/block_live.h"
 #include "plugins/plugins.h"
 
 #include <algorithm>
@@ -8,22 +8,25 @@
 // ---------------------------------------------------------------------------
 // A plugin block's parameters, and the plugin's own editor
 //
-// The parameter list is the point of this dialog. A plugin's own window is a
+// The parameter list is the point of this window. A plugin's own window is a
 // picture of knobs: usable if you can see it, and nothing at all if you cannot.
 // So every parameter the plugin declares is listed as text, with its value
 // spelled the way the plugin spells it, and edited with a slider or a popup
 // like any other setting in FastRoute. The editor is a button under it, for
 // the parts of a plugin its parameter list does not describe.
 //
-// The dialog loads its own copy of the plugin rather than reaching into the
-// one the audio graph is running. That means changes are heard when OK or
-// Apply is pressed rather than while the slider moves - the same as every
-// other block dialog here - and it keeps the audio thread out of a dialog's
-// lifetime.
+// It is a live window like every other block's (block_dialogs.mm): a change is
+// written into the block, saved and pushed into the running session as it is
+// made, and Command-Z takes it back. The window loads its own copy of the
+// plugin rather than reaching into the one the audio graph is running - that
+// is what it asks for ParamText, and what the plugin's editor is attached to -
+// and the block's parameter values are read out of that copy. The running
+// graph hears them through the block, by the same path as any other change,
+// which keeps the audio thread out of a window's lifetime.
 //
-// The dialog is app-modal, and a modal session shuts every other window out
-// of events. The editor window says it works while modal, which is what lets
-// somebody use the plugin's own knobs with the dialog still up.
+// The plugin's own editor knows nothing of FastRoute, so while it is open its
+// copy of the plugin is looked at four times a second, and whatever the knobs
+// have changed is taken into the block the same way.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -36,11 +39,9 @@ const int kSliderRange = 1000;
 // focus is inside the plugin's view: plugin views swallow keys, so Escape is
 // caught before the view sees it.
 @interface FRPluginEditorWindow : NSWindow
-@property (nonatomic, copy) void (^onClose)(void);
 @end
 
 @implementation FRPluginEditorWindow
-- (BOOL)worksWhenModal { return YES; }
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (void)sendEvent:(NSEvent*)e
 {
@@ -54,32 +55,96 @@ const int kSliderRange = 1000;
 }
 @end
 
-// Everything the dialog keeps between events: the block being edited (a copy,
-// written back on OK), the dialog's own instance of the plugin, and the
-// controls that change with the selected parameter.
+// Everything the window keeps between events and across rebuilds: its own
+// instance of the plugin, what each parameter was last seen at, and the
+// controls of the current build that change with the selected parameter.
 @interface FRPluginDialog : NSObject <NSWindowDelegate>
 {
 @public
-    Block work;
     std::unique_ptr<PluginInstance> plugin;
     std::vector<PlugParam> params;
+    // Each parameter's value when the window last looked, in `params` order.
+    // A difference is a change made somewhere other than these controls -
+    // which, while the editor is open, means the plugin's own knobs.
+    std::vector<double> seen;
+    // Each parameter's value as the block last put it there or took it out,
+    // in `params` order: what "unchanged" means when the block is read.
+    std::vector<double> base;
     std::wstring loadError;
+    std::wstring plugName;
 }
-@property (nonatomic, strong) FRDialog* dialog;
+@property (nonatomic, weak) FRBlockWindow* owner;
 @property (nonatomic, strong) FRList* list;
 @property (nonatomic, strong) FRSlider* slider;
 @property (nonatomic, strong) NSPopUpButton* choice;
 @property (nonatomic, strong) NSTextField* valueLabel;
-@property (nonatomic, strong) NSButton* editorButton;
-@property (nonatomic, strong) NSButton* resetButton;
-@property (nonatomic, strong) NSButton* enabledBox;
 @property (nonatomic, strong) FRPluginEditorWindow* editor;
+@property (nonatomic, strong) NSTimer* poll;
 // Set while the controls are being filled from the plugin, so that putting a
 // value into the slider is not mistaken for the user moving it.
 @property (nonatomic) BOOL syncing;
 @end
 
 @implementation FRPluginDialog
+
+- (FRDialog*)dialog { return self.owner.dialog; }
+
+- (void)rememberValues
+{
+    seen.clear();
+    if (!plugin) return;
+    for (const PlugParam& p : params) seen.push_back(plugin->GetParam(p.id));
+}
+
+// The instance as the block has it: every parameter at its default, and then
+// the block's values over the top - which is what a freshly loaded copy of the
+// plugin given this block would hold, and so what the running graph holds.
+- (void)takeValuesFrom:(const Block&)b defaultsFirst:(bool)defaults
+{
+    if (!plugin) return;
+    if (defaults)
+        for (const PlugParam& p : params) plugin->SetParam(p.id, p.defaultValue);
+    for (const auto& kv : b.plugParams) plugin->SetParam(kv.first, kv.second);
+    [self rememberValues];
+    base = seen;
+}
+
+- (void)load:(const Block&)b
+{
+    plugName = b.plugName;
+    PluginDesc d;
+    d.format = PlugFormatFromInt(b.plugFormat);
+    d.path = b.plugPath;
+    d.uid = b.plugUid;
+    d.name = b.plugName;
+
+    std::wstring err;
+    plugin = LoadPlugin(d, &err);
+    if (!plugin)
+    {
+        loadError = err;
+        if (!err.empty()) LogError(err);
+        return;
+    }
+    // A plugin has to be running before it will answer about its parameters
+    // in any useful way, so it is started here at the rate the session would
+    // use. Nothing is fed through it.
+    std::wstring startErr;
+    if (!plugin->Start(kDefaultRate, kMaxRenderBlock, &startErr))
+        LogError(FormatW(L"%s would not start for its parameters window. %s",
+                         d.name.c_str(), startErr.c_str()));
+    params = plugin->Params();
+    // Whatever the block last had is put back before anything is shown, so
+    // the list reads as the settings rather than as the defaults.
+    [self takeValuesFrom:b defaultsFirst:false];
+}
+
+- (void)unload
+{
+    [self closeEditor];
+    if (plugin) plugin->Stop();
+    plugin.reset();
+}
 
 - (NSInteger)selected
 {
@@ -169,6 +234,8 @@ const int kSliderRange = 1000;
     self.syncing = NO;
 }
 
+// The slider or the popup, into the plugin. The window hears of the change
+// from the slider itself; the popup is this object's, so it says so.
 - (void)applyFromControls
 {
     if (self.syncing) return;
@@ -189,6 +256,7 @@ const int kSliderRange = 1000;
     }
 
     plugin->SetParam(p.id, v);
+    if ((size_t)sel < seen.size()) seen[(size_t)sel] = plugin->GetParam(p.id);
     [self.slider setReadoutText:NS(plugin->ParamText(p.id, v))];
     [self.list setText:[self rowText:(size_t)sel] row:sel];
 }
@@ -197,28 +265,70 @@ const int kSliderRange = 1000;
 {
     (void)sender;
     [self applyFromControls];
+    [self.dialog noteChange];
 }
 
 - (void)resetToDefaults
 {
     if (!plugin) return;
     for (const PlugParam& p : params) plugin->SetParam(p.id, p.defaultValue);
+    [self rememberValues];
     [self fillList];
     [self syncValueControls];
     [self.dialog.window makeFirstResponder:self.list.table];
+    [self.dialog noteChange];
 }
 
-// Reads every parameter out of the plugin and into the block. This is what
-// makes an edit stick, and it is also how the plugin's own editor is read
-// back: whatever it changed is simply what the plugin now says it is set to.
-- (void)harvest
+// Every parameter, out of the plugin and into the block. The plugin's own
+// editor may have changed things these controls never saw, so everything is
+// read rather than only what was touched here. A plugin that would not load
+// leaves the block's values exactly as they were: they are what makes it work
+// again when the plugin comes back.
+//
+// Values that are just as the block left them are not written at all. A block
+// that has never had its values taken out holds none, and moving through the
+// list sets the slider from code, which the window hears as a change: writing
+// every default in then would be an undo step that changes nothing.
+- (void)readInto:(Block&)e
 {
     if (!plugin) return;
-    work.plugParams.clear();
-    for (const PlugParam& p : params) work.plugParams.push_back({ p.id, plugin->GetParam(p.id) });
+    std::vector<double> now;
+    for (const PlugParam& p : params) now.push_back(plugin->GetParam(p.id));
+    if (now == base) return;
+    base = now;
+    e.plugParams.clear();
+    for (size_t i = 0; i < params.size(); ++i) e.plugParams.push_back({ params[i].id, now[i] });
 }
 
 // --- the editor window -----------------------------------------------------
+
+// What the plugin's own knobs have done since the window last looked: shown
+// in the list, and taken into the block as a change of its own.
+- (void)pollEditor
+{
+    if (!plugin || seen.size() != params.size()) return;
+    bool changed = false;
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        const double v = plugin->GetParam(params[i].id);
+        if (v == seen[i]) continue;
+        seen[i] = v;
+        changed = true;
+        [self.list setText:[self rowText:i] row:(NSInteger)i];
+    }
+    if (!changed) return;
+    if ([self selected] >= 0) [self syncValueControls];
+
+    FRBlockWindow* w = self.owner;
+    if (!w) return;
+    // Anything pending from the window's own controls goes in first, so the
+    // two are not folded into one undo.
+    [w.dialog flushChange];
+    Block cur;
+    if (![w current:&cur]) return;
+    [self readInto:cur];
+    [w commit:cur named:@"Plugin Window"];
+}
 
 - (void)openEditor
 {
@@ -226,8 +336,8 @@ const int kSliderRange = 1000;
     if (self.editor) { [self.editor makeKeyAndOrderFront:nil]; return; }
     if (!plugin->HasEditor())
     {
-        ShowAlert(self.dialog.window, @"This plugin has no editor of its own. Its "
-                                      @"parameters are all in the list.", NO);
+        [self.owner tell:L"This plugin has no editor of its own. Its parameters are "
+                         L"all in the list."];
         return;
     }
 
@@ -237,7 +347,7 @@ const int kSliderRange = 1000;
                     backing:NSBackingStoreBuffered
                       defer:NO];
     win.releasedWhenClosed = NO;
-    win.title = NS(work.plugName + L" - FastRoute");
+    win.title = NS(plugName + L" - FastRoute");
     win.delegate = self;
     // The plugin's view is attached to a plain view of our own, so that the
     // window's content view stays ours to size.
@@ -248,8 +358,8 @@ const int kSliderRange = 1000;
     std::wstring err;
     if (!plugin->OpenEditor((__bridge WindowHandle)host, &w, &h, &err))
     {
-        ShowAlert(self.dialog.window,
-                  NS(err.empty() ? std::wstring(L"The plugin's editor would not open.") : err), YES);
+        [self.owner tell:err.empty() ? std::wstring(L"The plugin's editor would not open.")
+                                     : err];
         return;
     }
     // The plugin says how big it wants to be; the window is sized around that
@@ -262,21 +372,30 @@ const int kSliderRange = 1000;
     [win setFrameTopLeftPoint:NSMakePoint(NSMaxX(df) + 12, NSMaxY(df))];
     [win makeKeyAndOrderFront:nil];
     self.editor = win;
+
+    [self rememberValues];
+    __weak FRPluginDialog* weak = self;
+    self.poll = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer* t) {
+        (void)t;
+        [weak pollEditor];
+    }];
+    [[NSRunLoop currentRunLoop] addTimer:self.poll forMode:NSRunLoopCommonModes];
 }
 
-// Closes the editor window, telling the plugin to let go first, and reads the
-// parameters back so the list shows what the editor did.
+// Closes the editor window, telling the plugin to let go first. Whatever the
+// knobs did since the last look is taken in before they go.
 - (void)closeEditor
 {
     if (!self.editor) return;
+    [self pollEditor];
+    [self.poll invalidate];
+    self.poll = nil;
     FRPluginEditorWindow* win = self.editor;
     self.editor = nil;
     win.delegate = nil;
     if (plugin) plugin->CloseEditor();
     [win orderOut:nil];
     [win close];
-    [self fillList];
-    [self syncValueControls];
 }
 
 - (BOOL)windowShouldClose:(NSWindow*)sender
@@ -295,140 +414,111 @@ const int kSliderRange = 1000;
 @end
 
 // ---------------------------------------------------------------------------
+// The builder
+// ---------------------------------------------------------------------------
 
-bool EditPluginBlock(NSWindow* parent, Block& b, BlockApplyFn apply)
+FRReadFields BuildPluginParams(FRBlockWindow* w, const Block& b)
 {
-    FRPluginDialog* ctx = [FRPluginDialog new];
-    ctx->work = b;
-
-    PluginDesc d;
-    d.format = PlugFormatFromInt(b.plugFormat);
-    d.path = b.plugPath;
-    d.uid = b.plugUid;
-    d.name = b.plugName;
-
-    std::wstring err;
-    ctx->plugin = LoadPlugin(d, &err);
-    if (ctx->plugin)
+    FRPluginDialog* me = w.keep;
+    if (!me)
     {
-        // A plugin has to be running before it will answer about its
-        // parameters in any useful way, so it is started here at the rate the
-        // session would use. Nothing is fed through it.
-        std::wstring startErr;
-        if (!ctx->plugin->Start(kDefaultRate, kMaxRenderBlock, &startErr))
-            LogError(FormatW(L"%s would not start for its settings dialog. %s",
-                             d.name.c_str(), startErr.c_str()));
-        ctx->params = ctx->plugin->Params();
-        // Whatever the block last had is put back before anything is shown, so
-        // the list reads as the settings rather than as the defaults.
-        for (const auto& kv : b.plugParams) ctx->plugin->SetParam(kv.first, kv.second);
+        // Loaded once for the window, not once per build: a rebuild after an
+        // undo must not tear down the plugin, or its editor with it.
+        me = [FRPluginDialog new];
+        me.owner = w;
+        w.keep = me;
+        [me load:b];
+        [w onClose:^{ [me unload]; }];
     }
     else
     {
-        ctx->loadError = err;
-        if (!err.empty()) LogError(err);
+        // Built again from a block that may have been put back by an undo, so
+        // the instance - and the editor showing it - is set to match.
+        [me takeValuesFrom:b defaultsFirst:true];
     }
 
-    FRDialog* dlg = [[FRDialog alloc] initWithTitle:@"Plugin Block"];
-    ctx.dialog = dlg;
-    dlg.hasApply = YES;
+    FRDialog* dlg = w.dialog;
 
     // What this is, or why it is not there.
-    if (ctx->plugin)
+    if (me->plugin)
     {
-        const PluginDesc& pd = ctx->plugin->Desc();
+        const PluginDesc& pd = me->plugin->Desc();
         [dlg addNote:NS(FormatW(L"%s%s%s, %s, %zu parameters.", pd.name.c_str(),
                                 pd.vendor.empty() ? L"" : L" by ", pd.vendor.c_str(),
-                                PlugFormatName(pd.format), ctx->params.size()))];
+                                PlugFormatName(pd.format), me->params.size()))];
     }
     else
     {
         const std::wstring who = b.plugName.empty() ? std::wstring(L"This plugin") : b.plugName;
-        std::wstring where = d.format == PlugFormat::Au
+        std::wstring where = PlugFormatFromInt(b.plugFormat) == PlugFormat::Au
             ? FormatW(L"%s is an Audio Unit that could not be loaded.", who.c_str())
             : FormatW(L"%s could not be loaded from %s.", who.c_str(), b.plugPath.c_str());
-        if (!ctx->loadError.empty()) where += L" " + ctx->loadError;
+        if (!me->loadError.empty()) where += L" " + me->loadError;
         where += L" Its settings are kept, so if the plugin comes back this block will "
                  L"work again.";
         [dlg addNote:NS(where)];
     }
 
-    ctx.list = [dlg addList:@"Parameters:" rows:10];
-    __weak FRPluginDialog* weak = ctx;
-    ctx.list.onSelect = ^(NSInteger) { [weak syncValueControls]; };
+    me.list = [dlg addList:@"Parameters:" rows:10];
+    __weak FRPluginDialog* weak = me;
+    me.list.onSelect = ^(NSInteger) { [weak syncValueControls]; };
 
-    ctx.slider = [dlg addSlider:@"Value:" min:0 max:kSliderRange value:0 page:kSliderRange / 20
-                         format:^NSString*(int v) {
-        FRPluginDialog* me = weak;
-        if (!me) return @"";
-        const NSInteger sel = [me selected];
+    me.slider = [dlg addSlider:@"Value:" min:0 max:kSliderRange value:0 page:kSliderRange / 20
+                        format:^NSString*(int v) {
+        FRPluginDialog* m = weak;
+        if (!m) return @"";
+        const NSInteger sel = [m selected];
         if (sel < 0) return @"";
-        const PlugParam& p = me->params[(size_t)sel];
-        return NS(me->plugin->ParamText(p.id, [me valueAtSlider:v param:p]));
+        const PlugParam& p = m->params[(size_t)sel];
+        return NS(m->plugin->ParamText(p.id, [m valueAtSlider:v param:p]));
     }];
-    ctx.slider.onChange = ^{ [weak applyFromControls]; };
+    me.slider.onChange = ^{ [weak applyFromControls]; };
 
     // The popup shares the slider's row and its label, so whichever of the two
     // is showing sits in the same place, under the same words.
-    NSStackView* row = (NSStackView*)ctx.slider.superview;
-    ctx.choice = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    ctx.choice.target = ctx;
-    ctx.choice.action = @selector(choiceChanged:);
-    ctx.choice.hidden = YES;
+    NSStackView* row = (NSStackView*)me.slider.superview;
+    me.choice = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    me.choice.target = me;
+    me.choice.action = @selector(choiceChanged:);
+    me.choice.hidden = YES;
+    me.valueLabel = nil;
     if ([row isKindOfClass:[NSStackView class]])
     {
-        [row insertArrangedSubview:ctx.choice atIndex:[row.arrangedSubviews indexOfObject:ctx.slider] + 1];
+        [row insertArrangedSubview:me.choice
+                           atIndex:[row.arrangedSubviews indexOfObject:me.slider] + 1];
         NSView* first = row.arrangedSubviews.firstObject;
-        if ([first isKindOfClass:[NSTextField class]] && first != (NSView*)ctx.slider)
-            ctx.valueLabel = (NSTextField*)first;
+        if ([first isKindOfClass:[NSTextField class]] && first != (NSView*)me.slider)
+            me.valueLabel = (NSTextField*)first;
     }
 
-    ctx.editorButton = [dlg makeButton:@"Open Plugin Window…" action:^{ [weak openEditor]; }];
-    ctx.resetButton = [dlg makeButton:@"Reset to Defaults" action:^{ [weak resetToDefaults]; }];
-    [dlg addRow:@[ ctx.editorButton, ctx.resetButton ]];
-    ctx.enabledBox = [dlg addCheckbox:@"Block enabled" checked:b.enabled];
+    NSButton* editorButton = [dlg makeButton:@"Open Plugin Window…"
+                                      action:^{ [weak openEditor]; }];
+    NSButton* resetButton = [dlg makeButton:@"Reset to Defaults"
+                                     action:^{ [weak resetToDefaults]; }];
+    [dlg addRow:@[ editorButton, resetButton ]];
+    NSButton* enabledBox = [dlg addCheckbox:@"Block enabled" checked:b.enabled];
+    w.enabledBox = enabledBox;
 
-    if (!ctx->plugin)
+    if (!me->plugin)
     {
-        ctx.list.table.enabled = NO;
-        ctx.editorButton.enabled = NO;
-        ctx.resetButton.enabled = NO;
-        ctx.slider.hidden = YES;
-        ctx.choice.hidden = YES;
+        me.list.table.enabled = NO;
+        editorButton.enabled = NO;
+        resetButton.enabled = NO;
+        me.slider.hidden = YES;
+        me.choice.hidden = YES;
+        dlg.initialFocus = enabledBox;
     }
     else
     {
-        [ctx fillList];
-        [ctx syncValueControls];
-        ctx.editorButton.enabled = ctx->plugin->HasEditor();
-        dlg.initialFocus = ctx->params.empty() ? nil : ctx.list.table;
+        [me fillList];
+        [me syncValueControls];
+        editorButton.enabled = me->plugin->HasEditor();
+        dlg.initialFocus = me->params.empty() ? enabledBox : me.list.table;
     }
 
-    dlg.onCommit = ^BOOL(BOOL isApply) {
-        FRPluginDialog* me = weak;
-        if (!me) return YES;
-        // The plugin's own editor may have changed things this dialog never
-        // saw, so everything is read back rather than only what was touched
-        // here. Apply leaves that editor open: the whole point of applying is
-        // to keep working, and taking the plugin's own window away mid-edit
-        // would be the opposite of that. OK closes it, and reads it back
-        // first.
-        if (!isApply) [me closeEditor];
-        [me harvest];
-        me->work.enabled = me.enabledBox.state == NSControlStateValueOn;
-        if (isApply)
-        {
-            if (apply && !apply(me->work)) return NO;
-            ApplyBeep();
-        }
-        return YES;
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        [me readInto:e];
+        e.enabled = enabledBox.state == NSControlStateValueOn;
     };
-    dlg.onCancel = ^{ [weak closeEditor]; };
-
-    const BOOL ok = [dlg runModal:parent];
-    [ctx closeEditor];
-    if (ok) b = ctx->work;
-    if (ctx->plugin) ctx->plugin->Stop();
-    ctx->plugin.reset();
-    return ok;
 }

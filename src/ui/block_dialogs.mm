@@ -1,12 +1,20 @@
 // ---------------------------------------------------------------------------
-// Every block's parameters dialog
+// Every block's parameters window
 //
 // The Windows build's ui_dialogs.cpp, from the slider helpers through
-// EditBlockParams, rebuilt on the toolkit in controls.h. Each dialog asks the
+// EditBlockParams, rebuilt on the toolkit in controls.h. Each window asks the
 // same questions in the same order with the same words as its Windows
 // counterpart in fastroute.rc, and every slider says what it is set to in the
 // words the Windows readout used - the readout text is the slider's
 // accessibilityValue, set in the same call, so the two cannot disagree.
+//
+// What is not the Windows build's is how a change takes effect. A Mac window
+// that edits something does not have OK, Apply and Cancel: it is live. Every
+// change is written into the session, saved, and pushed into the running
+// session as it is made, so it is heard while the slider is still under the
+// finger; Command-Z takes it back; Escape or Command-W closes the window; and
+// the session window stays usable beside it. Audio Hijack's inspectors work
+// this way, and so does everything else on the Mac that edits in place.
 //
 // The words themselves are in block_text.h, where the harness can check them.
 // ---------------------------------------------------------------------------
@@ -14,6 +22,7 @@
 #include "app.h"
 #include "audio/net.h"
 #include "audio/netcodec.h"
+#include "ui/block_live.h"
 #include "ui/block_text.h"
 
 #include <objc/runtime.h>
@@ -51,12 +60,30 @@ static void OnAction(NSControl* c, void (^block)(void))
     c.action = @selector(fire:);
 }
 
+// A control of the dialog's own whose action this file takes over. Taking it
+// over means the dialog no longer hears of the change by itself, so it is told
+// after `block` has run - which is also the order that matters: the readouts
+// and the rows that depend on this control are brought up to date first, and
+// the change is read from them afterwards.
+static void OnChange(FRDialog* d, NSControl* c, void (^block)(void))
+{
+    __weak FRDialog* wd = d;
+    OnAction(c, ^{
+        if (block) block();
+        [wd noteChange];
+    });
+}
+
 // Radio buttons are a group because they share a superview and an action, so
 // a set of them gets one target between them rather than one each.
-static void OnRadios(NSArray<NSButton*>* radios, void (^block)(void))
+static void OnRadios(FRDialog* d, NSArray<NSButton*>* radios, void (^block)(void))
 {
+    __weak FRDialog* wd = d;
     FRBlockDialogAction* t = [FRBlockDialogAction new];
-    t.block = block;
+    t.block = ^{
+        if (block) block();
+        [wd noteChange];
+    };
     for (NSButton* r in radios)
     {
         objc_setAssociatedObject(r, &kActionKey, t, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -189,27 +216,38 @@ static SliderFormat SignedDb()
     return ^NSString*(int v) { return NS(DbText(v)); };
 }
 
-static FRSlider* AddVolume(FRDialog* d, NSString* label, int value)
+// The volume and the enabled flag are on almost every block, and are the two
+// things that can be changed from outside the window - Option-Up in the list,
+// Space, a hotkey - so the window keeps hold of them to show such a change in
+// place.
+static FRSlider* AddVolume(FRBlockWindow* w, NSString* label, int value)
 {
-    return [d addSlider:label min:0 max:150 value:value page:10 format:Unit(L"%")];
+    FRSlider* s = [w.dialog addSlider:label min:0 max:150 value:value page:10
+                               format:Unit(L"%")];
+    w.volumeSlider = s;
+    return s;
 }
 
-static NSButton* AddEnabled(FRDialog* d, const Block& b)
+static NSButton* AddEnabled(FRBlockWindow* w, const Block& b)
 {
-    return [d addCheckbox:@"Block enabled" checked:b.enabled];
+    NSButton* box = [w.dialog addCheckbox:@"Block enabled" checked:b.enabled];
+    w.enabledBox = box;
+    return box;
 }
 
 static std::wstring FieldText(NSTextField* f) { return Trim(WS(f.stringValue)); }
 
-static void Refuse(FRDialog* d, NSView* focus, const std::wstring& msg)
+// One more sentence for the window's note line.
+static void Say(std::wstring& why, const std::wstring& more)
 {
-    ShowAlert(d.window, NS(msg), YES);
-    if (focus) [d.window makeFirstResponder:focus];
+    if (more.empty()) return;
+    if (!why.empty()) why += L" ";
+    why += more;
 }
 
-// Breaks the reference cycles the dialog's blocks make with its controls - a
+// Breaks the reference cycles a build's blocks make with its controls - a
 // slider whose format reads another slider, a list whose callbacks fill it -
-// once the dialog is finished with.
+// once its rows are finished with: before a rebuild, and as the window closes.
 static void ReleaseBlocks(NSView* v)
 {
     if ([v isKindOfClass:[FRSlider class]])
@@ -237,102 +275,478 @@ static void ReleaseBlocks(NSView* v)
 }
 
 // ---------------------------------------------------------------------------
-// OK, Apply and Cancel on a block's parameters
+// Where the focus is, by position
 //
-// Every parameter dialog collects its fields in one place, its read block, and
-// Apply runs that same block. What differs is only what happens at the end of
-// it: OK closes, Apply pushes the block into the running session and stays
-// where it is. There is deliberately no second copy of the reading that could
-// drift out of step with the first.
-//
-// Applied changes stick. Cancel afterwards undoes what was done since the last
-// Apply, not the Apply itself. That is what these three buttons mean in every
-// Windows dialog, and it is the only reading under which Apply is worth
-// having: the point of it is to hear a change against live audio and keep the
-// ones that were right.
-//
-// And it beeps. The change is meant to be heard, but a setting that was
-// already where you wanted it makes no audible difference, and a button that
-// might have done nothing is indistinguishable from one that is broken.
-//
-// The dialog works on a copy. Nothing reaches the caller's block until OK, or
-// until a Cancel that follows an Apply puts back what was applied - which is
-// also what makes the parametric EQ's live editing safe: its bands are written
-// into the copy as the sliders move, so a Cancel throws them away.
+// An undo, or a change made from outside, rebuilds the window's rows from the
+// block - which controls make sense can change with it. The control that had
+// the focus is gone with the old rows, and leaving VoiceOver to land at the top
+// of the window would lose the reader's place. So the focus is remembered as a
+// position among the controls that can take it, and put back at the same
+// position in the new rows: the same control, in every case where the rows
+// came back the same shape.
 // ---------------------------------------------------------------------------
 
-struct EditCtx
+static void Focusables(NSView* v, NSMutableArray<NSView*>* out)
 {
-    Block* target = nullptr;    // the caller's block
-    Block  e;                   // what the dialog is editing
-    Block  applied;             // what a Cancel goes back to, once applied
-    bool   didApply = false;
-    BlockApplyFn apply;
-};
-using Ctx = std::shared_ptr<EditCtx>;
-
-static Ctx MakeCtx(Block& b, const BlockApplyFn& apply)
-{
-    Ctx c = std::make_shared<EditCtx>();
-    c->target = &b;
-    c->e = b;
-    c->applied = b;
-    c->apply = apply;
-    return c;
+    if (v.hidden) return;
+    if (v != v.window.contentView && v.acceptsFirstResponder) [out addObject:v];
+    // A text field's insides are its field editor while it is being edited,
+    // and a list's are its cells: neither is a stop of its own.
+    if ([v isKindOfClass:[NSTextField class]] || [v isKindOfClass:[NSTableView class]])
+        return;
+    for (NSView* sub in v.subviews) Focusables(sub, out);
 }
 
-// Runs a block's dialog. `read` copies every field into c->e, or says why it
-// cannot and returns NO to keep the dialog open.
-static bool RunBlockDialog(FRDialog* d, NSWindow* parent, const Ctx& ctx,
-                           BOOL (^read)(void))
+static NSView* FocusedView(NSWindow* win)
 {
-    Ctx c = ctx;
-    d.hasApply = YES;
-    d.onCommit = ^BOOL(BOOL applying) {
-        if (!read()) return NO;
-        if (applying)
-        {
-            // What has been applied is no longer something Cancel can take back.
-            c->applied = c->e;
-            c->didApply = true;
-            if (c->apply && c->apply(c->e)) ApplyBeep();
-        }
-        return YES;
-    };
-
-    const BOOL ok = [d runModal:parent];
-
-    d.onCommit = nil;
-    d.onCancel = nil;
-    ReleaseBlocks(d.window.contentView);
-
-    if (ok)
+    NSResponder* r = win.firstResponder;
+    // While a field is being typed in, the first responder is the window's
+    // shared field editor; the field is what it is editing.
+    if ([r isKindOfClass:[NSTextView class]] && ((NSTextView*)r).isFieldEditor)
     {
-        *c->target = c->e;
-        return true;
+        id del = ((NSTextView*)r).delegate;
+        if ([del isKindOfClass:[NSView class]]) return (NSView*)del;
     }
-    // Cancel after Apply: the block is what was last applied, which the
-    // session already holds. Saying so lets the caller bring its list up to
-    // date, rather than leaving it showing the block from before the Apply.
-    if (c->didApply)
-    {
-        *c->target = c->applied;
-        return true;
-    }
-    return false;
+    return [r isKindOfClass:[NSView class]] ? (NSView*)r : nil;
 }
+
+static NSInteger FocusPosition(NSWindow* win)
+{
+    NSView* f = FocusedView(win);
+    if (!f) return -1;
+    NSMutableArray<NSView*>* all = [NSMutableArray array];
+    Focusables(win.contentView, all);
+    const NSUInteger at = [all indexOfObjectIdenticalTo:f];
+    if (at != NSNotFound) return (NSInteger)at;
+    for (NSUInteger i = 0; i < all.count; ++i)
+        if ([f isDescendantOf:all[i]]) return (NSInteger)i;
+    return -1;
+}
+
+static void FocusAt(NSWindow* win, NSInteger at)
+{
+    if (at < 0) return;
+    NSMutableArray<NSView*>* all = [NSMutableArray array];
+    Focusables(win.contentView, all);
+    if (all.count == 0) return;
+    [win makeFirstResponder:all[std::min((NSUInteger)at, all.count - 1)]];
+}
+
+// ---------------------------------------------------------------------------
+// The live window
+//
+// One per block, found by session id and block uid, never by position or
+// pointer: the list can be reordered, cut from, pasted into and undone while
+// the window is open, and a hotkey or the scheduler can change the block
+// underneath it. Every time the window reads or writes, it looks its block up
+// again, and when the block is no longer there it closes.
+//
+// Every change takes one path. The builder's read function copies every
+// field into a copy of the block as the document has it now - there is still
+// exactly one place per block type that reads its fields - and that copy is
+// written back by uid, saved, pushed into the running session, and the
+// session window redrawn. An undo action holding the block as it was is
+// registered on the window's own undo manager, which is where Command-Z in
+// this window goes; undoing writes the old block back by the same path and
+// rebuilds the rows from it.
+//
+// Nothing here puts up a message box. A field that cannot be used, a host
+// that does not resolve, a running session that would not take the change -
+// all of it is said in a note line at the bottom of the window, announced to
+// VoiceOver, and logged, because a box on every keystroke would make the
+// window unusable at exactly the moment it is being used.
+// ---------------------------------------------------------------------------
+
+typedef FRReadFields (*FRBuildFn)(FRBlockWindow* w, const Block& b);
+static FRBuildFn BuilderFor(const std::wstring& typeId);
+
+// The windows that are open, keyed by session and block. This is what keeps a
+// window's controller alive; the dialog keeps itself alive while on screen.
+static NSMutableDictionary<NSString*, FRBlockWindow*>* OpenWindows()
+{
+    static NSMutableDictionary<NSString*, FRBlockWindow*>* map = [NSMutableDictionary dictionary];
+    return map;
+}
+
+static NSString* WindowKey(int sessionId, unsigned int uid)
+{
+    return [NSString stringWithFormat:@"%d:%u", sessionId, uid];
+}
+
+// What one block is called: its own name when it has been given one, and its
+// type when it has not.
+static std::wstring NameOf(const Block& b)
+{
+    return b.label.empty() ? b.TypeName() : b.label;
+}
+
+// Pushes the document into a running session and says, in words, what went
+// wrong if it did not take. ApplyLiveEditQuiet rather than ApplyLiveEdit
+// because the latter puts a box up; the quiet one logs instead, so what it
+// logged is read back from the log to put in the window.
+static std::wstring PushToSession(int sessionId)
+{
+    if (!SessionRunning(sessionId)) return L"";
+
+    const std::vector<LogEntry> before = ErrorLogEntries();
+    ApplyLiveEditQuiet(sessionId);
+    const std::vector<LogEntry> after = ErrorLogEntries();
+
+    // The log is bounded, so a new entry does not always make it longer; the
+    // last one changing says so too.
+    const bool logged = !after.empty() &&
+        (after.size() != before.size() ||
+         after.back().text != before.back().text ||
+         after.back().when != before.back().when);
+
+    std::wstring out;
+    if (logged)
+        out = L"The running session could not take this change. " + after.back().text;
+    if (!SessionRunning(sessionId))
+        Say(out, L"The session has stopped; Command-R in its window runs it again.");
+    return out;
+}
+
+@implementation FRBlockWindow
+{
+    FRDialog* _dialog;
+    int _sessionId;
+    unsigned int _uid;
+    FRBuildFn _build;
+    FRReadFields _read;
+    // The block as this window last wrote it or was built from. A document
+    // that no longer matches it has been changed by something else.
+    Block _known;
+    NSTextField* _note;             // what could not be used, or went wrong
+    std::wstring _noteText;
+    std::wstring _lastLogged;       // so one problem is logged once, not per change
+    NSMutableArray* _teardown;      // this build's
+    NSMutableArray* _closers;       // the window's
+    BOOL _closing;
+    BOOL _quiet;                    // reading is not to happen: see rebuildFrom
+}
+
+- (instancetype)initWithSession:(int)sessionId uid:(unsigned int)uid build:(FRBuildFn)build
+{
+    if (!(self = [super init])) return nil;
+    _sessionId = sessionId;
+    _uid = uid;
+    _build = build;
+    _dialog = [[FRDialog alloc] initWithTitle:@""];
+    _teardown = [NSMutableArray array];
+    _closers = [NSMutableArray array];
+    return self;
+}
+
+- (FRDialog*)dialog { return _dialog; }
+- (int)sessionId { return _sessionId; }
+- (unsigned int)uid { return _uid; }
+
+- (Block*)find
+{
+    Session* s = g_store.ById(_sessionId);
+    return s ? FindBlockByUid(*s, _uid) : nullptr;
+}
+
+- (bool)current:(Block*)out
+{
+    Block* b = [self find];
+    if (b && out) *out = *b;
+    return b != nullptr;
+}
+
+- (void)onTeardown:(void (^)(void))block { if (block) [_teardown addObject:[block copy]]; }
+- (void)onClose:(void (^)(void))block    { if (block) [_closers addObject:[block copy]]; }
+
+- (void)retitle
+{
+    Session* s = g_store.ById(_sessionId);
+    Block* b = [self find];
+    if (!s || !b) return;
+    _dialog.window.title = NS(BlockWindowTitle(NameOf(*b), s->name));
+}
+
+// Sized to what the rows need, keeping the top left where it is: the window
+// is not to wander about the screen because a note appeared in it.
+- (void)fit
+{
+    NSWindow* win = _dialog.window;
+    const NSPoint topLeft = NSMakePoint(NSMinX(win.frame), NSMaxY(win.frame));
+    [win layoutIfNeeded];
+    const NSSize fit = win.contentView.fittingSize;
+    [win setContentSize:NSMakeSize(std::max(fit.width, (CGFloat)500), fit.height)];
+    if (win.visible) [win setFrameTopLeftPoint:topLeft];
+}
+
+- (void)endBuild
+{
+    for (void (^t)(void) in _teardown) t();
+    [_teardown removeAllObjects];
+    ReleaseBlocks(_dialog.window.contentView);
+}
+
+// The rows, from scratch, for `b`; and the note line under them, which keeps
+// saying whatever it was saying.
+- (void)buildFrom:(const Block&)b
+{
+    [self endBuild];
+    [_dialog removeAllRows];
+    self.enabledBox = nil;
+    self.volumeSlider = nil;
+    _read = _build(self, b);
+    _note = [_dialog addNote:NS(_noteText)];
+    _note.hidden = _noteText.empty();
+    _known = b;
+}
+
+- (void)rebuildFrom:(const Block&)b
+{
+    const NSInteger at = FocusPosition(_dialog.window);
+    [self buildFrom:b];
+    [self fit];
+    FocusAt(_dialog.window, at);
+    // Building sets controls, and a slider reports being set from code just
+    // as it reports being moved. Read, that would be a "change" back to what
+    // the block already is - or, for a plugin whose values round on the way
+    // in, not quite - and registering it after an undo would throw the redo
+    // away. So whatever building left pending is let go unread.
+    _quiet = YES;
+    [_dialog flushChange];
+    _quiet = NO;
+}
+
+- (void)openNear:(NSWindow*)near
+{
+    Block b;
+    if (![self current:&b]) return;
+    [self buildFrom:b];
+    [self retitle];
+    // Only now: building sets controls, and that is not a change.
+    __weak FRBlockWindow* ws = self;
+    _dialog.onChange = ^{ [ws changed]; };
+    _dialog.onClose = ^{ [ws closed]; };
+    [_dialog showLive:near];
+}
+
+// The note line. Hidden when there is nothing to say, so that it is not a
+// silent stop for VoiceOver; announced when it says something new, because
+// the focus is on the control that was changed rather than on the note.
+- (void)showNote:(const std::wstring&)text
+{
+    if (text == _noteText) return;
+    _noteText = text;
+    _note.stringValue = NS(text);
+    _note.hidden = text.empty();
+    [self fit];
+    if (!text.empty() && !_closing) Announce(NS(text));
+}
+
+- (void)logProblem:(const std::wstring& )why
+{
+    if (why.empty() || why == _lastLogged) return;
+    _lastLogged = why;
+    Session* s = g_store.ById(_sessionId);
+    Block* b = [self find];
+    const std::wstring where = (s && b) ? BlockWindowTitle(NameOf(*b), s->name) : std::wstring();
+    LogError(where.empty() ? why : where + L": " + why);
+}
+
+- (void)tell:(const std::wstring&)text
+{
+    [self logProblem:text];
+    [self showNote:text];
+}
+
+// Saving and pushing into the running session. What went wrong, in words.
+- (std::wstring)persist
+{
+    std::wstring out;
+    // nil: a failed save is logged rather than boxed, and said in the note.
+    if (!SaveStore(nil))
+        out = L"This change could not be saved. Help > Error Log says why.";
+    Say(out, PushToSession(_sessionId));
+    return out;
+}
+
+// The control that was changed, which is where the focus is, names the undo.
+- (NSString*)changeName
+{
+    NSView* v = FocusedView(_dialog.window);
+    NSString* label = v.accessibilityLabel;
+    if (!label.length && [v isKindOfClass:[NSButton class]]) label = ((NSButton*)v).title;
+    return NS(UndoNameFor(WS(label ? label : @"")));
+}
+
+// Typing in a field registers its own undo actions on this same undo manager,
+// against the field editor. Once the field's value is a change in the block,
+// they are actions on text that is no longer being edited, and undoing past
+// the change into them would edit whatever field the shared field editor is
+// in now. The change's own undo puts the field back.
+- (void)dropTypingUndo
+{
+    NSText* fe = [_dialog.window fieldEditor:NO forObject:nil];
+    if (!fe) return;
+    [_dialog.undoManager removeAllActionsWithTarget:fe];
+    if ([fe isKindOfClass:[NSTextView class]])
+        [_dialog.undoManager removeAllActionsWithTarget:((NSTextView*)fe).textStorage];
+}
+
+- (void)closeSoon
+{
+    if (_closing) return;
+    _closing = YES;
+    // Not now: this is reached from inside the dialog's own callbacks, and
+    // closing a window from inside its own change or close is re-entrant.
+    FRDialog* d = _dialog;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (d.window.visible) [d closeLive];
+        else                  [d.window close];
+    });
+}
+
+// `nb` into the document as a change, if it is one.
+- (void)write:(Block)nb why:(std::wstring)why named:(NSString*)name
+{
+    Block* pb = [self find];
+    if (!pb) { [self closeSoon]; return; }
+    nb.uid = _uid;
+
+    [self logProblem:why];
+    if (!SameBlockSettings(*pb, nb))
+    {
+        const Block before = *pb;
+        *pb = nb;
+        _known = nb;
+        Say(why, [self persist]);
+
+        NSUndoManager* um = _dialog.undoManager;
+        [self dropTypingUndo];
+        [um registerUndoWithTarget:self handler:^(FRBlockWindow* me) {
+            [me restore:before named:name];
+        }];
+        [um setActionName:name];
+
+        RefreshSessionWindow(_sessionId);
+        RefreshMainList();
+    }
+    [self showNote:why];
+}
+
+// onChange: the dialog has controls that were changed.
+- (void)changed
+{
+    if (_quiet) return;
+    Block* pb = [self find];
+    if (!pb) { [self closeSoon]; return; }
+    Block e = *pb;
+    std::wstring why;
+    if (_read) _read(e, why);
+    [self write:e why:why named:[self changeName]];
+}
+
+- (void)commit:(const Block&)b named:(NSString*)what
+{
+    [self write:b why:L"" named:what];
+}
+
+// Undo, and redo: the block as it was is written back the same way, and the
+// rows are rebuilt from it. The whole block, as it was before that change,
+// which is what the menu item promises.
+- (void)restore:(Block)old named:(NSString*)name
+{
+    Block* pb = [self find];
+    if (!pb) { [self closeSoon]; return; }
+    const Block now = *pb;
+    old.uid = _uid;
+    *pb = old;
+    // Before the refresh below, which would otherwise see a block it did not
+    // write and rebuild the window a second time.
+    _known = old;
+    const std::wstring trouble = [self persist];
+
+    // Registered while undoing, this is the redo; while redoing, the undo.
+    NSUndoManager* um = _dialog.undoManager;
+    [um registerUndoWithTarget:self handler:^(FRBlockWindow* me) {
+        [me restore:now named:name];
+    }];
+    [um setActionName:name];
+
+    RefreshSessionWindow(_sessionId);
+    RefreshMainList();
+    [self rebuildFrom:old];
+    [self retitle];
+    [self showNote:trouble];
+}
+
+// The document changed without this window: see SyncBlockParams.
+- (void)sync
+{
+    if (_closing) return;
+    Block* pb = [self find];
+    if (!pb) { [self closeSoon]; return; }
+    [self retitle];
+    if (SameBlockSettings(*pb, _known)) return;
+
+    // Only the things the list and the hotkeys change: shown in place, so a
+    // block switched off by its hotkey does not throw the reader to the top
+    // of a rebuilt window - and so the next change made here reads the new
+    // state rather than writing the old one back over it.
+    Block probe = _known;
+    probe.enabled = pb->enabled;
+    probe.volumePct = pb->volumePct;
+    probe.label = pb->label;
+    probe.hotkey = pb->hotkey;
+    if (SameBlockSettings(probe, *pb))
+    {
+        _known = *pb;
+        if (self.enabledBox) SetOn(self.enabledBox, pb->enabled);
+        if (self.volumeSlider && self.volumeSlider.value != pb->volumePct)
+            self.volumeSlider.value = pb->volumePct;
+        // A change made here a moment ago and not yet read is read now, with
+        // the controls already showing the new state, so it goes in on top of
+        // it rather than putting the old one back.
+        [_dialog flushChange];
+        return;
+    }
+    [self rebuildFrom:*pb];
+}
+
+// onClose: after any pending change has been read.
+- (void)closed
+{
+    _closing = YES;
+    [self endBuild];
+    for (void (^c)(void) in _closers) c();
+    [_closers removeAllObjects];
+    _read = nil;
+    // Out of the map at once, so that asking for this block again opens a new
+    // window rather than finding this one; kept alive to the end of the turn,
+    // since this is called from inside the window's own close.
+    FRBlockWindow* keep = self;
+    [OpenWindows() removeObjectForKey:WindowKey(_sessionId, _uid)];
+    dispatch_async(dispatch_get_main_queue(), ^{ (void)keep; });
+}
+
+- (void)close
+{
+    _closing = YES;
+    if (_dialog.window.visible) [_dialog closeLive];
+    else                        [_dialog.window close];
+}
+
+@end
 
 // ---------------------------------------------------------------------------
 // Application input block
 // ---------------------------------------------------------------------------
 
-static bool EditApplication(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildApplication(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Application Input Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
 
-    const int startMode = c->e.appSource == AS_FOLLOW     ? 2
-                        : c->e.appSource == AS_FOREGROUND ? 1 : 0;
+    const int startMode = b.appSource == AS_FOLLOW     ? 2
+                        : b.appSource == AS_FOREGROUND ? 1 : 0;
     NSArray<NSButton*>* modes = [d addRadios:@"" items:@[
         @"Capture the application chosen below",
         @"Capture whatever is in front when this block starts",
@@ -399,7 +813,7 @@ static bool EditApplication(NSWindow* parent, Block& b, const BlockApplyFn& appl
         // ordinary case for a games block: none of them is running when the
         // session is being put together.
         std::wstring name;
-        if (!PromptForName(d.window, @"Add Application",
+        if (!PromptForName(wd.window, @"Add Application",
                            @"Application name, such as Google Chrome:", name))
             return;
         std::vector<std::wstring> keep = readList();
@@ -408,70 +822,72 @@ static bool EditApplication(NSWindow* parent, Block& b, const BlockApplyFn& appl
         if (!dup) keep.push_back(name);
         fill(keep);
         updateNote();
-        [d.window makeFirstResponder:list.table];
+        [wd.window makeFirstResponder:list.table];
+        [wd noteChange];
     });
     refreshBtn = Button(d, @"Refresh", ^{
         // The ticks are what is kept, not the highlighted row: refreshing must
         // not quietly drop a choice because its program stopped.
         fill(readList());
         updateNote();
-        [d.window makeFirstResponder:list.table];
+        [wd.window makeFirstResponder:list.table];
     });
     all = [NSButton checkboxWithTitle:@"Show every running program" target:nil action:nil];
     [d addRow:@[ addBtn, refreshBtn, all ]];
 
     note = [d addNote:@""];
     wait = [d addCheckbox:@"Wait for them to start rather than refusing to run"
-                  checked:c->e.appWaitForStart];
-    NSButton* enabled = AddEnabled(d, c->e);
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
+                  checked:b.appWaitForStart];
+    NSButton* enabled = AddEnabled(w, b);
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
 
     // Focus stays on the checkbox that was just toggled. The list is next
     // along, and being moved there instead would make it hard to tell what
-    // the checkbox had done.
+    // the checkbox had done. Showing more programs is not a change to the
+    // block, so the window is not told of it.
     OnAction(all, ^{ fill(readList()); updateNote(); });
-    // Only the note changes: what to wait for is the list, and the list is
-    // the same either way.
-    OnAction(wait, ^{ updateNote(); });
-    OnRadios(modes, ^{ modeState(); updateNote(); });
-    list.onToggle = ^(NSInteger row, BOOL on) { (void)row; (void)on; updateNote(); };
+    // Only the note changes on screen: what to wait for is the list, and the
+    // list is the same either way.
+    OnChange(d, wait, ^{ updateNote(); });
+    OnRadios(d, modes, ^{ modeState(); updateNote(); });
+    list.onToggle = ^(NSInteger row, BOOL on) {
+        (void)row; (void)on;
+        updateNote();
+        [wd noteChange];
+    };
 
-    fill(AppTargets(c->e));
+    fill(AppTargets(b));
     modeState();
     updateNote();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
+    return ^(Block& e, std::wstring& why) {
         const int mode = modeOf();
         const std::vector<std::wstring> picked = readList();
 
-        // Only a block that goes by name needs any. The other two work it out
-        // for themselves, and refusing them here would mean an empty list
-        // stopping a block that never reads it.
-        if (picked.empty() && mode == AS_NAMED)
-        {
-            Refuse(d, list.table,
-                   L"No application is ticked. Tick one or more in the list, or use "
-                   L"Add Application to name one that is not playing anything yet. "
-                   L"You can also point this block at whatever is in front instead, "
-                   L"which needs no list at all.");
-            return NO;
-        }
-
         // Kept whichever mode is chosen, so switching back to the list finds
         // what was picked before. processName stays as the first of them: it
-        // is what a FastRoute without this feature would read.
+        // is what a FastRoute without this feature would read. Only a block
+        // that goes by name needs any; with none ticked in that mode the block
+        // is left saying so, as unconfigured, which is what stops it running
+        // rather than quietly capturing a program nobody can see ticked.
         if (!picked.empty())
         {
-            c->e.appNames = picked;
-            c->e.processName = picked[0];
-            c->e.processId = 0;
+            e.appNames = picked;
+            e.processName = picked[0];
+            e.processId = 0;
         }
-        c->e.appSource = mode;
-        c->e.appWaitForStart = IsOn(wait);
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+        else if (mode == AS_NAMED)
+        {
+            e.appNames.clear();
+            e.processName.clear();
+            e.processId = 0;
+            Say(why, NoAppTickedText());
+        }
+        e.appSource = mode;
+        e.appWaitForStart = IsOn(wait);
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +914,14 @@ static void FillDevicePopup(NSPopUpButton* p, std::vector<AudioEndpoint>& endpoi
     FillPopup(p, titles, values, select);
 }
 
+// The device a popup is on now, as an id; empty for the system default.
+static std::wstring DevicePopupId(NSPopUpButton* p, const std::vector<AudioEndpoint>& endpoints)
+{
+    const int at = PopupValue(p, -1);
+    return (at >= 0 && (size_t)at < endpoints.size()) ? endpoints[(size_t)at].id
+                                                      : std::wstring();
+}
+
 static void ReadDevicePopup(NSPopUpButton* p, const std::vector<AudioEndpoint>& endpoints,
                             Block& b)
 {
@@ -514,99 +938,92 @@ static void ReadDevicePopup(NSPopUpButton* p, const std::vector<AudioEndpoint>& 
     }
 }
 
-static bool EditDevice(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildDevice(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    const bool render = c->e.typeId == BT_OUTPUT_DEVICE;
-    FRDialog* d = [[FRDialog alloc] initWithTitle:render ? @"Output Device Block"
-                                                         : @"Input Device Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
+    const bool render = b.typeId == BT_OUTPUT_DEVICE;
     auto endpoints = std::make_shared<std::vector<AudioEndpoint>>();
 
     NSPopUpButton* dev = [d addPopup:render ? @"Output device:" : @"Input device:"
                                items:@[] selected:-1];
-    FillDevicePopup(dev, *endpoints, render, c->e.deviceId);
+    FillDevicePopup(dev, *endpoints, render, b.deviceId);
     NSButton* refresh = Button(d, @"Refresh", ^{
-        FillDevicePopup(dev, *endpoints, render, c->e.deviceId);
-        [d.window makeFirstResponder:dev];
+        // Whatever is chosen now stays chosen: the list is refreshed to pick
+        // up a device plugged in since, not to start again.
+        FillDevicePopup(dev, *endpoints, render, DevicePopupId(dev, *endpoints));
+        [wd.window makeFirstResponder:dev];
     });
     AddToRow(dev, refresh);
 
-    NSButton* enabled = AddEnabled(d, c->e);
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        ReadDevicePopup(dev, *endpoints, c->e);
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        ReadDevicePopup(dev, *endpoints, e);
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Stream URL block
 // ---------------------------------------------------------------------------
 
-static bool EditStream(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildStream(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Stream URL Block"];
+    FRDialog* d = w.dialog;
 
-    NSTextField* url = [d addTextField:@"Stream address:" value:NS(c->e.url)];
+    NSTextField* url = [d addTextField:@"Stream address:" value:NS(b.url)];
     // Which decoder takes which format is worth saying, because the two
     // halves are different code and fail differently.
     [d addNote:@"Ogg Vorbis and Opus are decoded by FastRoute; MP3, AAC, FLAC and "
                @"the rest by macOS. An http or https address."];
 
-    FRSlider* buffer = [d addSlider:@"Buffer:" min:200 max:10000 value:c->e.bufferMs
+    FRSlider* buffer = [d addSlider:@"Buffer:" min:200 max:10000 value:b.bufferMs
                                page:500 format:Unit(L" ms")];
     [d addNote:@"A bigger buffer rides out a worse connection, and is that much more delay."];
 
     NSButton* reconnect = [d addCheckbox:@"Reconnect automatically if the stream drops"
-                                 checked:c->e.reconnect];
+                                 checked:b.reconnect];
     NSTextField* retry = [d addNumberField:@"Wait this long before trying again, in seconds:"
-                                       min:1 max:3600 value:c->e.retrySeconds];
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
-    NSButton* enabled = AddEnabled(d, c->e);
+                                       min:1 max:3600 value:b.retrySeconds];
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
 
     void (^sync)(void) = ^{ SetAvailable(retry, IsOn(reconnect)); };
-    OnAction(reconnect, sync);
+    OnChange(d, reconnect, sync);
     sync();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
+    return ^(Block& e, std::wstring& why) {
+        // An address that cannot be opened is not applied: the block keeps the
+        // one it had, and the note says why the field and the block differ.
         const std::wstring want = FieldText(url);
         if (want.empty())
-        {
-            Refuse(d, url, L"Type the address of the stream, starting with "
-                           L"http:// or https://.");
-            return NO;
-        }
-        if (wcsncasecmp(want.c_str(), L"http://", 7) != 0 &&
-            wcsncasecmp(want.c_str(), L"https://", 8) != 0)
-        {
-            Refuse(d, url, L"FastRoute opens http:// and https:// addresses. "
-                           L"For a file already on this Mac, use a player "
-                           L"application and capture it with an Application block.");
-            return NO;
-        }
+            Say(why, L"Type the address of the stream, starting with http:// or "
+                     L"https://. Until then the address has not been changed.");
+        else if (wcsncasecmp(want.c_str(), L"http://", 7) != 0 &&
+                 wcsncasecmp(want.c_str(), L"https://", 8) != 0)
+            Say(why, L"FastRoute opens http:// and https:// addresses, so this one "
+                     L"has not been applied. For a file already on this Mac, use a "
+                     L"player application and capture it with an Application block.");
+        else
+            e.url = want;
 
         const std::wstring retryText = FieldText(retry);
         const int r = retry.intValue;
-        const bool got = !retryText.empty();
-        if (IsOn(reconnect) && (!got || r < 1 || r > 3600))
-        {
-            Refuse(d, retry, L"Type how long to wait before trying again, from "
-                             L"1 to 3600 seconds.");
-            return NO;
-        }
+        const bool got = !retryText.empty() && r >= 1 && r <= 3600;
+        if (got) e.retrySeconds = r;
+        else if (IsOn(reconnect))
+            Say(why, L"Type how long to wait before trying again, from 1 to 3600 "
+                     L"seconds. Until then the wait has not been changed.");
 
-        c->e.url = want;
-        c->e.bufferMs = buffer.value;
-        c->e.reconnect = IsOn(reconnect);
-        if (got && r >= 1 && r <= 3600) c->e.retrySeconds = r;
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+        e.bufferMs = buffer.value;
+        e.reconnect = IsOn(reconnect);
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -618,16 +1035,16 @@ static bool EditStream(NSWindow* parent, Block& b, const BlockApplyFn& apply)
 // list to be picked from.
 // ---------------------------------------------------------------------------
 
-static bool EditSystem(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildSystem(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"System Audio Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
     auto endpoints = std::make_shared<std::vector<AudioEndpoint>>();
     auto names = std::make_shared<std::vector<std::wstring>>();   // one per row
 
     NSPopUpButton* dev = [d addPopup:@"Capture what is playing on this device:"
                                items:@[] selected:-1];
-    FillDevicePopup(dev, *endpoints, true, c->e.deviceId);
+    FillDevicePopup(dev, *endpoints, true, b.deviceId);
 
     FRList* list = [d addList:@"Exclude these applications:" rows:7];
     list.checkable = YES;
@@ -644,10 +1061,7 @@ static bool EditSystem(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     // vanish off the list because it happens not to be running today.
     void (^fill)(const std::vector<std::wstring>&) = ^(const std::vector<std::wstring>& checked) {
         names->clear();
-        const int at = PopupValue(dev, -1);
-        const std::wstring id = (at >= 0 && (size_t)at < endpoints->size())
-            ? (*endpoints)[(size_t)at].id : std::wstring();
-        for (const AudioProcess& p : EnumAudioProcessesOn(id))
+        for (const AudioProcess& p : EnumAudioProcessesOn(DevicePopupId(dev, *endpoints)))
         {
             bool dup = false;
             for (const std::wstring& n : *names) if (IEquals(n, p.exeName)) dup = true;
@@ -675,20 +1089,18 @@ static bool EditSystem(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         // Keep what is ticked: refreshing is for picking up an application
         // that has started since, not for starting again.
         std::vector<std::wstring> keep = readList();
-        const int at = PopupValue(dev, -1);
-        const std::wstring keepId = (at >= 0 && (size_t)at < endpoints->size())
-            ? (*endpoints)[(size_t)at].id : std::wstring();
-        FillDevicePopup(dev, *endpoints, true, keepId);
+        FillDevicePopup(dev, *endpoints, true, DevicePopupId(dev, *endpoints));
         fill(keep);
-        [d.window makeFirstResponder:list.table];
+        [wd.window makeFirstResponder:list.table];
     });
     AddToRow(dev, refresh);
     // A different device has different applications playing to it.
-    OnAction(dev, ^{ fill(readList()); });
+    OnChange(d, dev, ^{ fill(readList()); });
+    list.onToggle = ^(NSInteger row, BOOL on) { (void)row; (void)on; [wd noteChange]; };
 
     NSButton* add = RowButton(d, @"Add Application...", ^{
         std::wstring name;
-        if (!PromptForName(d.window, @"Exclude Application",
+        if (!PromptForName(wd.window, @"Exclude Application",
                            @"Application name, such as Google Chrome:", name))
             return;
         std::vector<std::wstring> keep = readList();
@@ -696,12 +1108,13 @@ static bool EditSystem(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         for (const std::wstring& e : keep) if (IEquals(e, name)) dup = true;
         if (!dup) keep.push_back(name);
         fill(keep);
-        [d.window makeFirstResponder:list.table];
+        [wd.window makeFirstResponder:list.table];
+        [wd noteChange];
     });
 
     // Excluding anything at all needs process taps. A build that runs at all
     // has them, but the question is kept in one place, and if it is ever no
-    // the dialog says so before the block is tried rather than after.
+    // the window says so before the block is tried rather than after.
     if (ProcessTapsAvailable())
         [d addNote:@"With nothing excluded, everything playing to this device is "
                    @"captured. Excluding an application leaves it out, together "
@@ -715,65 +1128,61 @@ static bool EditSystem(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         add.enabled = NO;
     }
 
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
-    NSButton* enabled = AddEnabled(d, c->e);
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
 
-    fill(c->e.excludeApps);
+    fill(b.excludeApps);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        ReadDevicePopup(dev, *endpoints, c->e);
-        c->e.excludeApps = readList();
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        ReadDevicePopup(dev, *endpoints, e);
+        e.excludeApps = readList();
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Gain effect block
 // ---------------------------------------------------------------------------
 
-static bool EditGain(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildGain(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Gain Effect Block"];
-    FRSlider* vol = AddVolume(d, @"Gain applied to everything above this block:",
-                              c->e.volumePct);
-    NSButton* enabled = AddEnabled(d, c->e);
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+    FRSlider* vol = AddVolume(w, @"Gain applied to everything above this block:",
+                              b.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Denoise blocks
 // ---------------------------------------------------------------------------
 
-static bool EditDenoise(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildDenoise(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    const bool speex = c->e.typeId == BT_FX_SPEEX;
-    FRDialog* d = [[FRDialog alloc] initWithTitle:speex ? @"Speex Denoise Block"
-                                                        : @"RNNoise Denoise Block"];
+    FRDialog* d = w.dialog;
+    const bool speex = b.typeId == BT_FX_SPEEX;
 
     // RNNoise has no strength control of its own: the model decides how much
     // to remove, so only the mix is meaningful there.
     FRSlider* sup = nil;
     if (speex)
-        sup = [d addSlider:@"Noise suppression:" min:3 max:45 value:c->e.suppressDb
+        sup = [d addSlider:@"Noise suppression:" min:3 max:45 value:b.suppressDb
                       page:10 format:Unit(L" dB")];
     FRSlider* mix = [d addSlider:@"Mix, dry to fully denoised:" min:0 max:100
-                           value:c->e.mixPct page:10 format:Unit(L"%")];
-    NSButton* enabled = AddEnabled(d, c->e);
+                           value:b.mixPct page:10 format:Unit(L"%")];
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        if (sup) c->e.suppressDb = sup.value;
-        c->e.mixPct = mix.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        if (sup) e.suppressDb = sup.value;
+        e.mixPct = mix.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -866,7 +1275,7 @@ static void FillRateAndDepth(const Files& f, int wantRate, int wantBits)
 // The bitrates the chosen format can be written at, at the chosen rate.
 // libvorbis refuses 192 kbps at 22050 Hz, so for Ogg this list shortens as
 // the rate comes down - and a bitrate that cannot be written must not be
-// something the dialog let you pick.
+// something the window let you pick.
 static void FillBitrate(const Files& f, int want)
 {
     const RecFormat fmt = (RecFormat)SelectedFormat(f, 0);
@@ -915,7 +1324,11 @@ static Files AddFileFields(FRDialog* d, const Block& b, NSString* folderLabel,
     NSButton* browse = Button(d, @"Browse...", ^{
         std::wstring folder = Trim(WS(folderField.stringValue));
         if (PickFolder(wd.window, browseTitle, folder))
+        {
             folderField.stringValue = NS(folder);
+            // Set from code, which a text field does not report.
+            [wd noteChange];
+        }
         [wd.window makeFirstResponder:folderField];
     });
     AddToRow(f->folder, browse);
@@ -943,15 +1356,15 @@ static Files AddFileFields(FRDialog* d, const Block& b, NSString* folderLabel,
     FillBitrate(f, b.bitrateKbps);
 
     // The callbacks share the fields; ReleaseBlocks lets go of them, and so of
-    // the fields, when the dialog ends.
+    // the fields, when the rows go.
     Files keep = f;
-    OnAction(f->format, ^{ RefillRateAndDepth(keep); });
+    OnChange(d, f->format, ^{ RefillRateAndDepth(keep); });
     // Changing the rate can shorten what bitrates are left, for Ogg.
-    OnAction(f->rate, ^{ FillBitrate(keep, SelectedBitrate(keep)); });
+    OnChange(d, f->rate, ^{ FillBitrate(keep, SelectedBitrate(keep)); });
     return f;
 }
 
-static void ReadFileFields(const Files& f, Block& b)
+static void ReadFileFields(const Files& f, Block& b, std::wstring& why)
 {
     b.folder = Trim(WS(f->folder.stringValue));
     b.nameTemplate = Trim(WS(f->tmpl.stringValue));
@@ -963,24 +1376,31 @@ static void ReadFileFields(const Files& f, Block& b)
 
     b.recRateHz = SelectedRecRate(f);
     b.recBits = SelectedRecBits(f);
+
+    // Only a folder somebody typed: the Music folder's FastRoute folder not
+    // being there yet is what a recorder that has never run looks like.
+    if (!b.folder.empty())
+    {
+        const std::wstring dir = ResolveRecordFolder(b.folder);
+        if (!dir.empty() && !DirectoryExists(dir)) Say(why, FolderMissingText(dir));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Recorder block
 // ---------------------------------------------------------------------------
 
-static bool EditRecorder(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildRecorder(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Recorder Block"];
+    FRDialog* d = w.dialog;
 
-    Files files = AddFileFields(d, c->e, @"Save recordings to:",
+    Files files = AddFileFields(d, b, @"Save recordings to:",
                                 @"Choose where recordings are saved");
 
     // Position is the value, which is why the RM_ constants are 0, 1 and 2 in
     // that order.
-    const int startMode = (c->e.recMode >= RM_MIXED && c->e.recMode <= RM_BOTH)
-        ? c->e.recMode : RM_MIXED;
+    const int startMode = (b.recMode >= RM_MIXED && b.recMode <= RM_BOTH)
+        ? b.recMode : RM_MIXED;
     NSPopUpButton* mode = AddPopup(d, @"Recording mode:",
         { L"The mix, in one file", L"Each input block, in a file of its own",
           L"Both: the mix, and each input block" },
@@ -988,32 +1408,32 @@ static bool EditRecorder(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     NSTextField* modeNote = [d addNote:@""];
 
     NSButton* gate = [d addCheckbox:@"Skip silence, writing nothing while it is quiet"
-                            checked:c->e.skipSilence];
+                            checked:b.skipSilence];
     // The gate only ever cuts, so the top of its range is -20 dB.
-    const int level = std::min(-20, std::max(-80, c->e.silenceDb));
+    const int level = std::min(-20, std::max(-80, b.silenceDb));
     FRSlider* gateLevel = [d addSlider:@"Level:" min:-80 max:-20 value:level page:3
                                 format:SignedDb()];
     // One past the seconds range is "always": the gate opens once and never
     // shuts, so the threshold only decides when to start.
     FRSlider* hold = [d addSlider:@"Keep going for:" min:0 max:kHoldMaxSec + 1
-                            value:c->e.silenceHoldSec == kHoldAlways ? kHoldMaxSec + 1
-                                                                     : c->e.silenceHoldSec
+                            value:b.silenceHoldSec == kHoldAlways ? kHoldMaxSec + 1
+                                                                  : b.silenceHoldSec
                              page:10 format:^NSString*(int v) { return NS(HoldText(v)); }];
 
-    const int startSplit = (c->e.splitMode >= 0 && c->e.splitMode <= 2) ? c->e.splitMode : 0;
+    const int startSplit = (b.splitMode >= 0 && b.splitMode <= 2) ? b.splitMode : 0;
     NSPopUpButton* split = AddPopup(d, @"Start new file:",
         { L"Never", L"After a number of minutes", L"After a number of megabytes" },
         { 0, 1, 2 }, startSplit);
     NSTextField* every = [d addNumberField:@"Every:" min:1 max:4000
-                                     value:startSplit == 2 ? c->e.splitMb : c->e.splitMinutes];
+                                     value:startSplit == 2 ? b.splitMb : b.splitMinutes];
     NSTextField* units = [NSTextField labelWithString:@""];
     // The units belong to the field's name, which is where VoiceOver reads
     // them; on screen they sit after it, as on Windows.
     units.accessibilityElement = NO;
     AddToRow(every, units);
 
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
-    NSButton* enabled = AddEnabled(d, c->e);
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
 
     void (^sync)(void) = ^{
         const int m = PopupValue(mode, RM_MIXED);
@@ -1033,90 +1453,87 @@ static bool EditRecorder(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         every.accessibilityLabel = s > 0
             ? [NSString stringWithFormat:@"Every, %@", NS(SplitUnitsText(s))] : @"Every";
     };
-    OnAction(mode, sync);
-    OnAction(gate, sync);
-    OnAction(split, sync);
+    OnChange(d, mode, sync);
+    OnChange(d, gate, sync);
+    OnChange(d, split, sync);
     sync();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
+    return ^(Block& e, std::wstring& why) {
+        // How often to split is applied only when it is a number that can be
+        // used, and is otherwise left as it was and said.
         const int s = PopupValue(split, 0);
-        int v = 0;
+        e.splitMode = s;
         if (s)
         {
             const int hi = (s == 1) ? 1440 : 4000;
-            v = every.intValue;
+            const int v = every.intValue;
             if (FieldText(every).empty() || v < 1 || v > hi)
-            {
-                Refuse(d, every, FormatW(L"Type how many %s each file should hold, "
-                                         L"from %d to %d.",
-                                         s == 1 ? L"minutes" : L"megabytes", 1, hi));
-                return NO;
-            }
+                Say(why, FormatW(L"Type how many %s each file should hold, from %d "
+                                 L"to %d. Until then it has not been changed.",
+                                 s == 1 ? L"minutes" : L"megabytes", 1, hi));
+            else if (s == 1) e.splitMinutes = v;
+            else             e.splitMb = v;
         }
 
-        ReadFileFields(files, c->e);
-        c->e.recMode = PopupValue(mode, RM_MIXED);
-        c->e.skipSilence = IsOn(gate);
-        c->e.silenceDb = gateLevel.value;
-        c->e.silenceHoldSec = hold.value > kHoldMaxSec ? kHoldAlways : hold.value;
-        c->e.splitMode = s;
-        if (s == 1) c->e.splitMinutes = v;
-        else if (s == 2) c->e.splitMb = v;
-        c->e.volumePct = vol.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+        ReadFileFields(files, e, why);
+        e.recMode = PopupValue(mode, RM_MIXED);
+        e.skipSilence = IsOn(gate);
+        e.silenceDb = gateLevel.value;
+        e.silenceHoldSec = hold.value > kHoldMaxSec ? kHoldAlways : hold.value;
+        e.volumePct = vol.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Tone, EQ and channel blocks
 // ---------------------------------------------------------------------------
 
-static bool EditTone(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildTone(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Bass and Treble Block"];
+    FRDialog* d = w.dialog;
     FRSlider* bass = [d addSlider:@"Bass, low shelf at 100 Hz:" min:-15 max:15
-                            value:c->e.bassDb page:3 format:SignedDb()];
+                            value:b.bassDb page:3 format:SignedDb()];
     FRSlider* treb = [d addSlider:@"Treble, high shelf at 4 kHz:" min:-15 max:15
-                            value:c->e.trebleDb page:3 format:SignedDb()];
-    NSButton* enabled = AddEnabled(d, c->e);
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.bassDb = bass.value;
-        c->e.trebleDb = treb.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+                            value:b.trebleDb page:3 format:SignedDb()];
+    NSButton* enabled = AddEnabled(w, b);
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.bassDb = bass.value;
+        e.trebleDb = treb.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
-static bool EditEq10(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildEq10(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"10 Band EQ Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
     [d addNote:@"Gain for each band, from -12 to +12 dB:"];
 
     NSMutableArray<FRSlider*>* bands = [NSMutableArray array];
     for (int i = 0; i < kEqBands; ++i)
         [bands addObject:[d addSlider:NS(EqBandLabel(i) + L":") min:-12 max:12
-                                value:c->e.eqDb[i] page:3 format:SignedDb()]];
+                                value:b.eqDb[i] page:3 format:SignedDb()]];
 
+    // Setting the sliders reports the change by itself.
     RowButton(d, @"Reset to Flat", ^{
         for (FRSlider* s in bands) s.value = 0;
-        [d.window makeFirstResponder:bands[0]];
+        [wd.window makeFirstResponder:bands[0]];
     });
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        for (int i = 0; i < kEqBands; ++i) c->e.eqDb[i] = bands[(NSUInteger)i].value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        for (int i = 0; i < kEqBands; ++i) e.eqDb[i] = bands[(NSUInteger)i].value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
-static bool EditChannels(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildChannels(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Channel Mixer Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
 
     // Pan gets its own words because a position is a place, not a number.
     // PanText is the model's spelling, so the slider and the block's one-line
@@ -1130,9 +1547,9 @@ static bool EditChannels(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     for (int ch = 0; ch < kMixChannels; ++ch)
     {
         [vols addObject:[d addSlider:volLabels[(NSUInteger)ch] min:kChanGainMin max:kChanGainMax
-                               value:c->e.chanGainDb[ch] page:6 format:Unit(L" dB")]];
+                               value:b.chanGainDb[ch] page:6 format:Unit(L" dB")]];
         [pans addObject:[d addSlider:panLabels[(NSUInteger)ch] min:kChanPanMin max:kChanPanMax
-                               value:c->e.chanPan[ch] page:10 format:pan]];
+                               value:b.chanPan[ch] page:10 format:pan]];
     }
     [d addNote:@"The defaults - each channel hard over on its own side - change nothing."];
     RowButton(d, @"Reset channels", ^{
@@ -1144,33 +1561,33 @@ static bool EditChannels(NSWindow* parent, Block& b, const BlockApplyFn& apply)
             vols[(NSUInteger)ch].value = def.chanGainDb[ch];
             pans[(NSUInteger)ch].value = def.chanPan[ch];
         }
-        [d.window makeFirstResponder:vols[0]];
+        [wd.window makeFirstResponder:vols[0]];
     });
 
-    FRSlider* width = [d addSlider:@"Stereo width:" min:0 max:200 value:c->e.widthPct
+    FRSlider* width = [d addSlider:@"Stereo width:" min:0 max:200 value:b.widthPct
                               page:10 format:Unit(L"%")];
     [d addNote:@"0% is mono, 100% leaves the channels as they are, and 200% doubles "
                @"the difference between them."];
     NSButton* swap = [d addCheckbox:@"Reverse the left and right channels"
-                            checked:c->e.swapChannels];
+                            checked:b.swapChannels];
     NSButton* centre = [d addCheckbox:@"Cancel the centre, which removes most lead vocals"
-                              checked:c->e.centreCancel];
+                              checked:b.centreCancel];
     [d addNote:@"What centre cancel leaves behind is out of phase between the two "
                @"channels, so it disappears if the audio is later summed to mono."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
         for (int ch = 0; ch < kMixChannels; ++ch)
         {
-            c->e.chanGainDb[ch] = vols[(NSUInteger)ch].value;
-            c->e.chanPan[ch] = pans[(NSUInteger)ch].value;
+            e.chanGainDb[ch] = vols[(NSUInteger)ch].value;
+            e.chanPan[ch] = pans[(NSUInteger)ch].value;
         }
-        c->e.widthPct = width.value;
-        c->e.swapChannels = IsOn(swap);
-        c->e.centreCancel = IsOn(centre);
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+        e.widthPct = width.value;
+        e.swapChannels = IsOn(swap);
+        e.centreCancel = IsOn(centre);
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,14 +1599,16 @@ static bool EditChannels(NSWindow* parent, Block& b, const BlockApplyFn& apply)
 // controls to find out what it says, and the four controls below edit whatever
 // is selected.
 //
-// The bands are written into the block being edited as the controls move, so
-// the rows are always the truth; Cancel throws the copy away.
+// The bands live in a working copy as the controls move, so the rows are
+// always what the controls say; the read function takes all four bands from
+// it, which is what puts them into the block.
 // ---------------------------------------------------------------------------
 
-static bool EditParametric(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildParametric(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"4 Band Parametric EQ Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
+    auto work = std::make_shared<Block>(b);
 
     FRList* list = [d addList:@"Bands:" rows:4];
     NSPopUpButton* type = AddIndexPopup(d, @"Shape:", PT_COUNT, ParaTypeName, PT_PEAK);
@@ -1209,7 +1628,7 @@ static bool EditParametric(NSWindow* parent, Block& b, const BlockApplyFn& apply
 
     void (^fillList)(int) = ^(int select) {
         NSMutableArray<NSString*>* rows = [NSMutableArray array];
-        for (int i = 0; i < kParaBands; ++i) [rows addObject:NS(ParaBandText(c->e, i))];
+        for (int i = 0; i < kParaBands; ++i) [rows addObject:NS(ParaBandText(*work, i))];
         syncing = true;
         list.items = rows;
         list.selectedRow = select;
@@ -1218,23 +1637,23 @@ static bool EditParametric(NSWindow* parent, Block& b, const BlockApplyFn& apply
 
     // Rewrites one row in place, keeping the selection.
     void (^refreshRow)(int) = ^(int i) {
-        [list setText:NS(ParaBandText(c->e, i)) row:i];
+        [list setText:NS(ParaBandText(*work, i)) row:i];
     };
 
     // Shows the selected band in the four controls, and greys out what does
     // not apply: a pass filter has no gain, and an off band has nothing at all.
     void (^syncControls)(void) = ^{
         const int i = band;
-        const int t = c->e.paraType[i];
+        const int t = work->paraType[i];
         const bool on = t != PT_OFF;
         syncing = true;
         [type selectItemWithTag:t];
-        freq.value = PeqHzToPos(c->e.paraHz[i]);
+        freq.value = PeqHzToPos(work->paraHz[i]);
         // The stored frequency rather than the slider position's, which can
         // round to a neighbour of it.
-        [freq setReadoutText:NS(ParaHzText(c->e.paraHz[i]))];
-        gain.value = c->e.paraGainDb[i];
-        q.value = c->e.paraQ[i];
+        [freq setReadoutText:NS(ParaHzText(work->paraHz[i]))];
+        gain.value = work->paraGainDb[i];
+        q.value = work->paraQ[i];
         syncing = false;
         SetAvailable(freq, on);
         SetAvailable(q, on);
@@ -1256,23 +1675,25 @@ static bool EditParametric(NSWindow* parent, Block& b, const BlockApplyFn& apply
         band = (int)row;
         syncControls();
     };
+    // The sliders report themselves to the window; these only keep the
+    // working copy and its row up to date.
     freq.onChange = ^{
         if (syncing) return;
-        c->e.paraHz[band] = PeqPosToHz(freq.value);
+        work->paraHz[band] = PeqPosToHz(freq.value);
         refreshRow(band);
     };
     gain.onChange = ^{
         if (syncing) return;
-        c->e.paraGainDb[band] = gain.value;
+        work->paraGainDb[band] = gain.value;
         refreshRow(band);
     };
     q.onChange = ^{
         if (syncing) return;
-        c->e.paraQ[band] = q.value;
+        work->paraQ[band] = q.value;
         refreshRow(band);
     };
-    OnAction(type, ^{
-        c->e.paraType[band] = PopupValue(type, PT_PEAK);
+    OnChange(d, type, ^{
+        work->paraType[band] = PopupValue(type, PT_PEAK);
         syncControls();
         refreshRow(band);
     });
@@ -1281,98 +1702,102 @@ static bool EditParametric(NSWindow* parent, Block& b, const BlockApplyFn& apply
         Block fresh;
         for (int i = 0; i < kParaBands; ++i)
         {
-            c->e.paraType[i]   = fresh.paraType[i];
-            c->e.paraHz[i]     = fresh.paraHz[i];
-            c->e.paraGainDb[i] = fresh.paraGainDb[i];
-            c->e.paraQ[i]      = fresh.paraQ[i];
+            work->paraType[i]   = fresh.paraType[i];
+            work->paraHz[i]     = fresh.paraHz[i];
+            work->paraGainDb[i] = fresh.paraGainDb[i];
+            work->paraQ[i]      = fresh.paraQ[i];
         }
         band = 0;
         fillList(0);
         syncControls();
-        [d.window makeFirstResponder:list.table];
+        [wd.window makeFirstResponder:list.table];
+        [wd noteChange];
     });
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
     fillList(0);
     syncControls();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        // The bands were written as they were edited, so there is nothing to
-        // collect here but the enabled flag.
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        for (int i = 0; i < kParaBands; ++i)
+        {
+            e.paraType[i]   = work->paraType[i];
+            e.paraHz[i]     = work->paraHz[i];
+            e.paraGainDb[i] = work->paraGainDb[i];
+            e.paraQ[i]      = work->paraQ[i];
+        }
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Noise gate
 // ---------------------------------------------------------------------------
 
-static bool EditGate(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildGate(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Noise Gate Block"];
+    FRDialog* d = w.dialog;
     FRSlider* thresh = [d addSlider:@"Threshold, below which the gate shuts:"
                                 min:kGateThreshMin max:kGateThreshMax
-                              value:c->e.gateThreshDb page:3 format:Unit(L" dB")];
+                              value:b.gateThreshDb page:3 format:Unit(L" dB")];
     FRSlider* range = [d addSlider:@"Cut applied while it is shut:"
                                min:kGateRangeMin max:kGateRangeMax
-                             value:c->e.gateRangeDb page:3 format:Unit(L" dB")];
+                             value:b.gateRangeDb page:3 format:Unit(L" dB")];
     FRSlider* attack = [d addSlider:@"Attack, how fast it opens:"
                                 min:kGateAttackMin max:kGateAttackMax
-                              value:c->e.gateAttackMs page:5 format:Unit(L" ms")];
+                              value:b.gateAttackMs page:5 format:Unit(L" ms")];
     FRSlider* hold = [d addSlider:@"Hold, how long it stays open after the sound stops:"
                               min:kGateHoldMin max:kGateHoldMax
-                            value:c->e.gateHoldMs page:50 format:Unit(L" ms")];
+                            value:b.gateHoldMs page:50 format:Unit(L" ms")];
     FRSlider* release = [d addSlider:@"Release, how fast it shuts afterwards:"
                                  min:kGateReleaseMin max:kGateReleaseMax
-                               value:c->e.gateReleaseMs page:50 format:Unit(L" ms")];
+                               value:b.gateReleaseMs page:50 format:Unit(L" ms")];
     FRSlider* look = [d addSlider:@"Lookahead, how early it starts opening:"
                               min:kGateLookaheadMin max:kGateLookaheadMax
-                            value:c->e.gateLookaheadMs page:5 format:Unit(L" ms")];
+                            value:b.gateLookaheadMs page:5 format:Unit(L" ms")];
     [d addNote:@"The gate opens at the threshold but does not shut until the sound has "
                @"fallen 3 dB below it, so a signal sitting on the line does not switch "
                @"it on and off. A cut of 0 dB turns the gate off. The lookahead delays "
                @"the audio by its own length, which is how the gate can be open before "
                @"the sound arrives; set it at least as long as the attack, or the attack "
                @"will still be running when the sound gets there."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.gateThreshDb = thresh.value;
-        c->e.gateRangeDb = range.value;
-        c->e.gateAttackMs = attack.value;
-        c->e.gateHoldMs = hold.value;
-        c->e.gateReleaseMs = release.value;
-        c->e.gateLookaheadMs = look.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.gateThreshDb = thresh.value;
+        e.gateRangeDb = range.value;
+        e.gateAttackMs = attack.value;
+        e.gateHoldMs = hold.value;
+        e.gateReleaseMs = release.value;
+        e.gateLookaheadMs = look.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Compressor
 // ---------------------------------------------------------------------------
 
-static bool EditCompressor(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildCompressor(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Compressor Block"];
+    FRDialog* d = w.dialog;
 
     __block FRSlider* makeup = nil;
     FRSlider* thresh = [d addSlider:@"Threshold, the level reduction starts at:"
                                 min:kCompThreshMin max:kCompThreshMax
-                              value:c->e.compThreshDb page:3 format:Unit(L" dB")];
+                              value:b.compThreshDb page:3 format:Unit(L" dB")];
     FRSlider* ratio = [d addSlider:@"Ratio, how much of what is over it gets through:"
                                min:kCompRatioMin max:kCompRatioMax
-                             value:c->e.compRatio page:1 format:Unit(L":1")];
+                             value:b.compRatio page:1 format:Unit(L":1")];
     FRSlider* attack = [d addSlider:@"Attack, how fast it takes hold:"
                                 min:kCompAttackMin max:kCompAttackMax
-                              value:c->e.compAttackMs page:5 format:Unit(L" ms")];
+                              value:b.compAttackMs page:5 format:Unit(L" ms")];
     FRSlider* release = [d addSlider:@"Release, how fast it lets go again:"
                                  min:kCompReleaseMin max:kCompReleaseMax
-                               value:c->e.compReleaseMs page:50 format:Unit(L" ms")];
-    NSButton* autoMakeup = [d addCheckbox:@"Automatic makeup gain" checked:c->e.compAutoMakeup];
+                               value:b.compReleaseMs page:50 format:Unit(L" ms")];
+    NSButton* autoMakeup = [d addCheckbox:@"Automatic makeup gain" checked:b.compAutoMakeup];
 
     // The makeup readout says the figure either way. On automatic the slider
     // is unavailable rather than hidden, so tabbing past it still says what
@@ -1381,12 +1806,12 @@ static bool EditCompressor(NSWindow* parent, Block& b, const BlockApplyFn& apply
     __weak FRSlider* wThresh = thresh;
     __weak FRSlider* wRatio = ratio;
     makeup = [d addSlider:@"Makeup gain, added after the reduction:"
-                      min:0 max:kCompMakeupMax value:c->e.compMakeupDb page:3
+                      min:0 max:kCompMakeupMax value:b.compMakeupDb page:3
                    format:^NSString*(int v) {
                        return NS(CompMakeupText(wAuto && IsOn(wAuto), v,
                                                 wThresh.value, wRatio.value));
                    }];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
     void (^state)(void) = ^{
         SetAvailable(makeup, !IsOn(autoMakeup));
@@ -1396,95 +1821,92 @@ static bool EditCompressor(NSWindow* parent, Block& b, const BlockApplyFn& apply
     // so it is refreshed on either of them.
     thresh.onChange = ^{ [makeup refreshReadout]; };
     ratio.onChange = ^{ [makeup refreshReadout]; };
-    OnAction(autoMakeup, state);
+    OnChange(d, autoMakeup, state);
     state();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.compThreshDb = thresh.value;
-        c->e.compRatio = ratio.value;
-        c->e.compAttackMs = attack.value;
-        c->e.compReleaseMs = release.value;
-        c->e.compMakeupDb = makeup.value;
-        c->e.compAutoMakeup = IsOn(autoMakeup);
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.compThreshDb = thresh.value;
+        e.compRatio = ratio.value;
+        e.compAttackMs = attack.value;
+        e.compReleaseMs = release.value;
+        e.compMakeupDb = makeup.value;
+        e.compAutoMakeup = IsOn(autoMakeup);
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Limiter, normaliser and clipping monitor
 // ---------------------------------------------------------------------------
 
-static bool EditLimiter(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildLimiter(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Limiter Block"];
+    FRDialog* d = w.dialog;
     FRSlider* ceil = [d addSlider:@"Ceiling, which nothing is allowed above:"
                               min:kLimCeilingMin max:kLimCeilingMax
-                            value:c->e.limCeilingDb page:1 format:Unit(L" dB")];
+                            value:b.limCeilingDb page:1 format:Unit(L" dB")];
     FRSlider* release = [d addSlider:@"Release, how fast the level comes back:"
                                  min:kLimReleaseMin max:kLimReleaseMax
-                               value:c->e.limReleaseMs page:25 format:Unit(L" ms")];
+                               value:b.limReleaseMs page:25 format:Unit(L" ms")];
     FRSlider* look = [d addSlider:@"Lookahead, which is also the delay it adds:"
                               min:kLimLookaheadMin max:kLimLookaheadMax
-                            value:c->e.limLookaheadMs page:1 format:Unit(L" ms")];
+                            value:b.limLookaheadMs page:1 format:Unit(L" ms")];
     [d addNote:@"Lookahead holds the audio back so the level is already down when a peak "
                @"arrives. At zero there is nothing to look ahead at and the ceiling is "
                @"enforced by clipping."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.limCeilingDb = ceil.value;
-        c->e.limReleaseMs = release.value;
-        c->e.limLookaheadMs = look.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.limCeilingDb = ceil.value;
+        e.limReleaseMs = release.value;
+        e.limLookaheadMs = look.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
-static bool EditNormaliser(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildNormaliser(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Normaliser Block"];
+    FRDialog* d = w.dialog;
     FRSlider* target = [d addSlider:@"Target level, which the loudest part is brought to:"
                                 min:kNormTargetMin max:kNormTargetMax
-                              value:c->e.normTargetDb page:2 format:Unit(L" dB")];
+                              value:b.normTargetDb page:2 format:Unit(L" dB")];
     FRSlider* look = [d addSlider:@"Lookahead, which is also the delay it adds:"
                               min:kNormLookaheadMin max:kNormLookaheadMax
-                            value:c->e.normLookaheadMs page:10 format:Unit(L" ms")];
+                            value:b.normLookaheadMs page:10 format:Unit(L" ms")];
     FRSlider* maxGain = [d addSlider:@"Maximum boost, the most it will ever turn up:"
                                  min:kNormMaxGainMin max:kNormMaxGainMax
-                               value:c->e.normMaxGainDb page:2 format:Unit(L" dB")];
+                               value:b.normMaxGainDb page:2 format:Unit(L" dB")];
     FRSlider* release = [d addSlider:@"Release, how fast the gain comes back up:"
                                  min:kNormReleaseMin max:kNormReleaseMax
-                               value:c->e.normReleaseMs page:250 format:Unit(L" ms")];
+                               value:b.normReleaseMs page:250 format:Unit(L" ms")];
     [d addNote:@"The gain follows the signal so the loudest part sits on the target. "
                @"Lookahead holds the audio back so the level is already down when a peak "
                @"arrives. Maximum boost is what stops a quiet passage being lifted until "
                @"the room tone is loud."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.normTargetDb = target.value;
-        c->e.normLookaheadMs = look.value;
-        c->e.normMaxGainDb = maxGain.value;
-        c->e.normReleaseMs = release.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.normTargetDb = target.value;
+        e.normLookaheadMs = look.value;
+        e.normMaxGainDb = maxGain.value;
+        e.normReleaseMs = release.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
-static bool EditClipMonitor(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildClipMonitor(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Clipping Monitor Block"];
+    FRDialog* d = w.dialog;
     FRSlider* thresh = [d addSlider:@"Level that counts as clipping:"
                                 min:kClipThreshMin max:kClipThreshMax
-                              value:c->e.clipThreshDb page:1
+                              value:b.clipThreshDb page:1
                              format:^NSString*(int v) { return NS(ClipThreshText(v)); }];
     FRSlider* interval = [d addSlider:@"Least time between beeps:"
                                   min:kClipIntervalMin max:kClipIntervalMax
-                                value:c->e.clipIntervalS page:1 format:Unit(L" s")];
+                                value:b.clipIntervalS page:1 format:Unit(L" s")];
     // On a Mac the beep is FastRoute's own sound, and FastRoute always leaves
     // itself out of what it captures - so unlike on Windows, not even a
     // session capturing system audio hears it.
@@ -1492,99 +1914,120 @@ static bool EditClipMonitor(NSWindow* parent, Block& b, const BlockApplyFn& appl
                @"goes to the default output device, not into this session, so nothing "
                @"downstream hears it - and since FastRoute always leaves itself out of "
                @"what it captures, not even a session capturing system audio picks it up."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.clipThreshDb = thresh.value;
-        c->e.clipIntervalS = interval.value;
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.clipThreshDb = thresh.value;
+        e.clipIntervalS = interval.value;
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Buffer block
 // ---------------------------------------------------------------------------
 
-static bool EditBuffer(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildBuffer(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Buffer Block"];
+    FRDialog* d = w.dialog;
+    __weak FRBlockWindow* ww = w;
 
     FRSlider* secs = [d addSlider:@"How much audio to keep:" min:kBufSecondsMin
-                              max:kBufSecondsMax value:c->e.bufSeconds page:30
+                              max:kBufSecondsMax value:b.bufSeconds page:30
                            format:^NSString*(int v) { return NS(DurationText(v)); }];
     FRSlider* step = [d addSlider:@"How far one rewind or fast forward moves:"
-                              min:kBufStepMin max:kBufStepMax value:c->e.bufStepSec
+                              min:kBufStepMin max:kBufStepMax value:b.bufStepSec
                              page:5 format:Unit(L" s")];
 
-    Files files = AddFileFields(d, c->e, @"Save the buffer to:",
+    Files files = AddFileFields(d, b, @"Save the buffer to:",
                                 @"Choose where the buffer is saved");
 
+    // The keys are not a field of this window, so they are read from the
+    // block as the document has it.
     __block NSTextField* note = nil;
+    auto keysOf = std::make_shared<Block>(b);
     void (^syncNote)(void) = ^{
+        Block cur;
+        const Block& k = [ww current:&cur] ? cur : *keysOf;
         int bound = 0;
-        for (int a = 0; a < BA_COUNT; ++a) if (c->e.actionKey[a].Set()) ++bound;
+        for (int a = 0; a < BA_COUNT; ++a) if (k.actionKey[a].Set()) ++bound;
         note.stringValue = NS(BufferKeysNote(bound));
     };
-    NSButton* keys = RowButton(d, @"Action Hotkeys...", ^{
-        // Edits the copy, so the keys are kept or dropped with everything
-        // else in this dialog.
-        if (EditBlockActions(d.window, c->e)) syncNote();
+    RowButton(d, @"Action Hotkeys...", ^{
+        // A question with buttons of its own, and an edit of its own: the
+        // keys it sets are one change, undone as one, made to the block as
+        // it is now - with anything still pending from this window in it.
+        FRBlockWindow* me = ww;
+        if (!me) return;
+        [me.dialog flushChange];
+        Block cur;
+        if (![me current:&cur]) return;
+        if (!EditBlockActions(me.dialog.window, cur)) return;
+        [me commit:cur named:@"Action Hotkeys"];
+        syncNote();
     });
-    (void)keys;
     note = [d addNote:@""];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
     syncNote();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.bufSeconds = secs.value;
-        c->e.bufStepSec = step.value;
-        ReadFileFields(files, c->e);
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        e.bufSeconds = secs.value;
+        e.bufStepSec = step.value;
+        ReadFileFields(files, e, why);
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Net Receive
 //
-// The list is the point of this dialog. A sender announces itself, so nobody
+// The list is the point of this window. A sender announces itself, so nobody
 // should have to know an address to listen to one: the list fills itself in
-// while the dialog is open, and choosing a row fills in everything underneath
+// while the window is open, and choosing a row fills in everything underneath
 // it. The address and port are still there for a sender that does not
 // announce - a VBAN host, or one across a subnet where multicast does not
 // reach - but they are the fallback rather than the way in.
 // ---------------------------------------------------------------------------
 
-// A port field: blank is the protocol's own default, written as 0.
-static bool ReadPort(NSTextField* f, int* port)
-{
-    const std::wstring t = FieldText(f);
-    if (t.empty()) { *port = 0; return true; }
-    for (wchar_t ch : t) if (ch < L'0' || ch > L'9') return false;
-    if (t.size() > 5) return false;
-    const int v = (int)wcstol(t.c_str(), nullptr, 10);
-    if (v < 1 || v > 65535) return false;
-    *port = v;
-    return true;
-}
-
 // What net::Resolve makes of the block, which is the same judgement the
 // session will make when it starts. A name that does not resolve may only be
-// a machine that is switched off, so this asks rather than refuses.
-static BOOL CheckNetSettings(FRDialog* d, const Block& b, bool sending, NSView* focus)
+// a machine that is switched off, so it is said and the settings are kept
+// anyway, as Windows' "Keep them anyway?" did.
+//
+// Resolving a name can wait on the network, so it is only asked again when
+// something it depends on has changed - not for every step of the buffer
+// slider.
+struct ResolveCache
 {
-    net::Settings s;
+    std::wstring key;
     std::wstring err;
-    if (net::Resolve(b, sending, &s, &err)) return YES;
-    const int r = AskQuestion(d.window, @"FastRoute",
-                              [NSString stringWithFormat:@"%@\n\nKeep these settings anyway?",
-                                                         NS(err)],
-                              @[ @"Go Back", @"Keep Them" ]);
-    if (r == 1) return YES;
-    if (focus) [d.window makeFirstResponder:focus];
-    return NO;
+};
+
+static void CheckNetSettings(ResolveCache& cache, const Block& b, bool sending,
+                             std::wstring& why)
+{
+    const std::wstring key = FormatW(L"%d|%d|%d|%s|%s", b.netProtocol, b.netMode, b.netPort,
+                                     b.netAddress.c_str(), b.netStreamName.c_str());
+    if (key != cache.key)
+    {
+        cache.key = key;
+        cache.err.clear();
+        net::Settings s;
+        if (!net::Resolve(b, sending, &s, &cache.err) && cache.err.empty())
+            cache.err = L"These network settings do not work out.";
+    }
+    if (!cache.err.empty())
+        Say(why, cache.err + L" The settings are kept anyway.");
+}
+
+// The port field, read: applied when it is a port, and otherwise left as it
+// was and said - a port of 70000 is not one a block can be set to.
+static void ReadPortField(NSTextField* f, Block& e, std::wstring& why)
+{
+    int p = 0;
+    if (ParsePort(WS(f.stringValue), &p)) e.netPort = p;
+    else Say(why, BadPortText(WS(f.stringValue)));
 }
 
 struct NetRecvState
@@ -1595,27 +2038,41 @@ struct NetRecvState
     bool filling = false;
 };
 
-static bool EditNetReceive(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildNetReceive(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    auto st = std::make_shared<NetRecvState>();
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Net Receive Block"];
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
+
+    // The listener owns a thread and a socket, and the window is the only
+    // reason either exists, so it lives exactly as long as the window - not
+    // as long as one set of rows, or an undo would forget every sender heard.
+    auto st = std::static_pointer_cast<NetRecvState>(w->state);
+    if (!st)
+    {
+        st = std::make_shared<NetRecvState>();
+        st->listener = std::make_shared<net::Listener>();
+        w->state = st;
+        [w onClose:^{ st->listener.reset(); }];
+    }
+    st->shown.clear();
+    st->chosenId = b.netSourceId;
+    auto cache = std::make_shared<ResolveCache>();
 
     NSPopUpButton* protocol = AddIndexPopup(d, @"Protocol:", kNetProtocolCount,
-                                            NetProtocolName, c->e.netProtocol);
+                                            NetProtocolName, b.netProtocol);
     FRList* found = [d addList:@"Senders found on the network:" rows:5];
     NSButton* again = [d addButton:@"Search again" action:nil];
     NSTextField* address = [d addTextField:@"Machine sending it, if it is not in the list:"
-                                     value:NS(c->e.netAddress)];
+                                     value:NS(b.netAddress)];
     NSTextField* port = [d addTextField:@"Port:"
-                                  value:c->e.netPort > 0
-                                      ? [NSString stringWithFormat:@"%d", c->e.netPort] : @""];
-    NSTextField* name = [d addTextField:@"Stream name:" value:NS(c->e.netStreamName)];
+                                  value:b.netPort > 0
+                                      ? [NSString stringWithFormat:@"%d", b.netPort] : @""];
+    NSTextField* name = [d addTextField:@"Stream name:" value:NS(b.netStreamName)];
     FRSlider* buffer = [d addSlider:@"Buffer, how much it holds back before playing:"
                                 min:kNetBufferMsMin max:kNetBufferMsMax
-                              value:c->e.netBufferMs page:25 format:Unit(L" ms")];
+                              value:b.netBufferMs page:25 format:Unit(L" ms")];
     NSTextField* note = [d addNote:@""];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
     // Rebuilt rather than patched, because peers come and go. What has to
     // survive a rebuild is the selection: a list that reshuffled under
@@ -1664,7 +2121,7 @@ static bool EditNetReceive(NSWindow* parent, Block& b, const BlockApplyFn& apply
 
     // Choosing a row fills in everything under it, so that the address, the
     // port and the name all say what was chosen rather than having to be
-    // copied across by hand.
+    // copied across by hand - and, being set from code, the window is told.
     found.onSelect = ^(NSInteger row) {
         if (st->filling || row < 0 || (size_t)row >= st->shown.size()) return;
         const net::Peer& p = st->shown[(size_t)row];
@@ -1675,6 +2132,7 @@ static bool EditNetReceive(NSWindow* parent, Block& b, const BlockApplyFn& apply
         address.stringValue = NS(net::AddrText(p.group ? p.group : p.from));
         port.stringValue = [NSString stringWithFormat:@"%d",
                             (int)(p.port ? p.port : net::kDataPort)];
+        [wd noteChange];
     };
 
     OnAction(again, ^{
@@ -1683,125 +2141,67 @@ static bool EditNetReceive(NSWindow* parent, Block& b, const BlockApplyFn& apply
             st->listener->Poke();
             fill();
         }
-        [d.window makeFirstResponder:found.table];
+        [wd.window makeFirstResponder:found.table];
     });
     void (^syncNote)(void) = ^{
         note.stringValue = NS(NetRecvNoteText(PopupValue(protocol, NP_FASTROUTE)));
     };
-    OnAction(protocol, syncNote);
+    OnChange(d, protocol, syncNote);
 
-    // The listener owns a thread and a socket, and the dialog is the only
-    // reason either exists, so it lives exactly as long as the dialog.
-    st->chosenId = c->e.netSourceId;
-    st->listener = std::make_shared<net::Listener>();
     fill();
     syncNote();
 
-    // Every second, in the common modes so that it runs inside the modal
-    // dialog's own run loop mode as well.
+    // Every second, in the common modes so that it keeps running while a
+    // menu is open or a question is up.
     NSTimer* timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES
                                               block:^(NSTimer* t) { (void)t; fill(); }];
     [[NSRunLoop currentRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    [w onTeardown:^{ [timer invalidate]; }];
 
-    const bool ok = RunBlockDialog(d, parent, c, ^BOOL {
-        int p = 0;
-        if (!ReadPort(port, &p))
-        {
-            Refuse(d, port, L"Type a port from 1 to 65535, or leave it blank for "
-                            L"the usual one.");
-            return NO;
-        }
-        Block probe = c->e;
-        probe.netProtocol = PopupValue(protocol, NP_FASTROUTE);
-        probe.netAddress = FieldText(address);
-        probe.netStreamName = FieldText(name);
-        probe.netPort = p;
-        probe.netBufferMs = buffer.value;
-        probe.netSourceId = st->chosenId;
-        probe.enabled = IsOn(enabled);
-        if (!CheckNetSettings(d, probe, false, address)) return NO;
-        c->e = probe;
-        return YES;
-    });
-
-    [timer invalidate];
-    st->listener.reset();
-    return ok;
-}
-
-// ---------------------------------------------------------------------------
-// Opus, in more detail
-//
-// On a dialog of its own rather than six more rows on the Net Send block's,
-// which already has eleven controls on it. Bitrate stays out there because it
-// is the one anybody changes; these are the ones that are set once for a
-// particular link and then left alone.
-// ---------------------------------------------------------------------------
-
-static bool EditNetOpus(NSWindow* parent, Block& b)
-{
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Opus Settings"];
-    FRSlider* loss = [d addSlider:@"Protect against loss of:" min:kNetOpusLossMin
-                              max:kNetOpusLossMax value:b.netOpusLossPct page:5
-                           format:Unit(L"%")];
-    FRSlider* cplx = [d addSlider:@"Complexity, quality against processor time:"
-                              min:kNetOpusComplexityMin max:kNetOpusComplexityMax
-                            value:b.netOpusComplexity page:1 format:Unit(L"")];
-    NSPopUpButton* signal = AddIndexPopup(d, @"What it is carrying:", kNetOpusSignalCount,
-                                          NetOpusSignalName, b.netOpusSignal);
-    NSPopUpButton* mode = AddIndexPopup(d, @"Bitrate mode:", kNetOpusRateModeCount,
-                                        NetOpusRateModeName, b.netOpusRateMode);
-    NSButton* dtx = [d addCheckbox:@"Send almost nothing while the input is silent"
-                           checked:b.netOpusDtx];
-    NSTextField* note = [d addNote:@""];
-
-    void (^sync)(void) = ^{ note.stringValue = NS(NetOpusNoteText(loss.value, IsOn(dtx))); };
-    loss.onChange = sync;
-    cplx.onChange = sync;
-    OnAction(dtx, sync);
-    sync();
-
-    Block* target = &b;
-    d.onCommit = ^BOOL(BOOL applying) {
-        (void)applying;
-        target->netOpusLossPct = loss.value;
-        target->netOpusComplexity = cplx.value;
-        target->netOpusSignal = PopupValue(signal, NOS_AUTO);
-        target->netOpusRateMode = PopupValue(mode, NOR_VBR);
-        target->netOpusDtx = IsOn(dtx);
-        return YES;
+    return ^(Block& e, std::wstring& why) {
+        e.netProtocol = PopupValue(protocol, NP_FASTROUTE);
+        e.netAddress = FieldText(address);
+        e.netStreamName = FieldText(name);
+        ReadPortField(port, e, why);
+        e.netBufferMs = buffer.value;
+        e.netSourceId = st->chosenId;
+        e.enabled = IsOn(enabled);
+        CheckNetSettings(*cache, e, false, why);
     };
-    const BOOL ok = [d runModal:parent];
-    d.onCommit = nil;
-    ReleaseBlocks(d.window.contentView);
-    return ok;
 }
 
 // ---------------------------------------------------------------------------
 // Net Send
+//
+// The Opus settings were a dialog of their own on Windows, kept off this one
+// because it already had eleven controls. A live window cannot hand off to a
+// dialog with its own OK and Cancel without bringing back the very thing it
+// replaced, so they are here, after the bitrate, and unavailable unless the
+// codec is Opus. They are the ones that are set once for a particular link
+// and then left alone, which is why they come after the ones that are not.
 // ---------------------------------------------------------------------------
 
-static bool EditNetSend(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildNetSend(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Net Send Block"];
+    FRDialog* d = w.dialog;
+    auto cache = std::make_shared<ResolveCache>();
 
     NSPopUpButton* protocol = AddIndexPopup(d, @"Protocol:", kNetProtocolCount,
-                                            NetProtocolName, c->e.netProtocol);
+                                            NetProtocolName, b.netProtocol);
     NSPopUpButton* mode = AddIndexPopup(d, @"Send to:", kNetModeCount,
-                                        NetModeName, c->e.netMode);
-    NSTextField* address = [d addTextField:@"Address:" value:NS(c->e.netAddress)];
+                                        NetModeName, b.netMode);
+    NSTextField* address = [d addTextField:@"Address:" value:NS(b.netAddress)];
     NSTextField* port = [d addTextField:@"Port:"
-                                  value:c->e.netPort > 0
-                                      ? [NSString stringWithFormat:@"%d", c->e.netPort] : @""];
-    NSTextField* name = [d addTextField:@"Stream name:" value:NS(c->e.netStreamName)];
+                                  value:b.netPort > 0
+                                      ? [NSString stringWithFormat:@"%d", b.netPort] : @""];
+    NSTextField* name = [d addTextField:@"Stream name:" value:NS(b.netStreamName)];
     NSPopUpButton* codec = AddIndexPopup(d, @"Codec:", net::kNetCodecCount,
                                          // Called through a lambda rather than
                                          // named, so the symbol is bound on its
                                          // first call rather than at load.
                                          [](int i) { return net::NetCodecName(i); },
-                                         c->e.netCodec >= 0 && c->e.netCodec < net::kNetCodecCount
-                                             ? c->e.netCodec : net::NC_PCM16);
+                                         b.netCodec >= 0 && b.netCodec < net::kNetCodecCount
+                                             ? b.netCodec : net::NC_PCM16);
 
     // What a packet really holds, at the codec chosen now. VBAN always sends
     // 16 bit PCM, whatever the codec popup said before it was disabled.
@@ -1810,35 +2210,44 @@ static bool EditNetSend(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         return PopupValue(codec, net::NC_PCM16);
     };
     FRSlider* packet = [d addSlider:@"Packet length:" min:kNetPacketMsMin max:kNetPacketMsMax
-                              value:c->e.netPacketMs page:2
+                              value:b.netPacketMs page:2
                              format:^NSString*(int v) {
         const int frames = net::FramesPerPacketFor(codecNow(), kDefaultRate, v);
         return NS(PacketText(v, frames, kDefaultRate));
     }];
     FRSlider* kbps = [d addSlider:@"Opus bitrate:" min:kNetOpusKbpsMin max:kNetOpusKbpsMax
-                            value:c->e.netOpusKbps page:32 format:Unit(L" kbps")];
-    __block void (^sync)(void) = nil;
-    NSButton* more = Button(d, @"Opus settings...", ^{
-        EditNetOpus(d.window, c->e);
-        if (sync) sync();
-    });
-    AddToRow(kbps, more);
+                            value:b.netOpusKbps page:32 format:Unit(L" kbps")];
+
+    FRSlider* loss = [d addSlider:@"Opus protects against loss of:" min:kNetOpusLossMin
+                              max:kNetOpusLossMax value:b.netOpusLossPct page:5
+                           format:Unit(L"%")];
+    FRSlider* cplx = [d addSlider:@"Opus complexity, quality against processor time:"
+                              min:kNetOpusComplexityMin max:kNetOpusComplexityMax
+                            value:b.netOpusComplexity page:1 format:Unit(L"")];
+    NSPopUpButton* signal = AddIndexPopup(d, @"What Opus is carrying:", kNetOpusSignalCount,
+                                          NetOpusSignalName, b.netOpusSignal);
+    NSPopUpButton* rateMode = AddIndexPopup(d, @"Opus bitrate mode:", kNetOpusRateModeCount,
+                                            NetOpusRateModeName, b.netOpusRateMode);
+    NSButton* dtx = [d addCheckbox:@"Send almost nothing while the input is silent"
+                           checked:b.netOpusDtx];
+    NSTextField* opusNote = [d addNote:@""];
+
     FRSlider* ttl = [d addSlider:@"Hops a group packet may cross:" min:kNetTtlMin
-                             max:kNetTtlMax value:c->e.netTtl page:1 format:Unit(L"")];
+                             max:kNetTtlMax value:b.netTtl page:1 format:Unit(L"")];
     NSTextField* note = [d addNote:@""];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
     // Which controls mean anything depends on the other controls, so this is
     // one function rather than scattered enabling: VBAN can only carry PCM, a
-    // bitrate is only Opus's business, and the note has to say what the
-    // settings actually come to in packets and kilobits.
-    sync = ^{
+    // bitrate and the rest of Opus are only Opus's business, and the notes
+    // have to say what the settings actually come to in packets and kilobits.
+    void (^sync)(void) = ^{
         const bool vban = PopupValue(protocol, NP_FASTROUTE) == NP_VBAN;
         const int m = PopupValue(mode, NM_MULTICAST);
         if (vban)
         {
             // Not merely disabled: shown as what it will actually send, so the
-            // dialog never reads back something untrue.
+            // window never reads back something untrue.
             [codec selectItemWithTag:net::NC_PCM16];
         }
         const int cd = codecNow();
@@ -1849,8 +2258,8 @@ static bool EditNetSend(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         // promising something it does not do.
         SetAvailable(ttl, m == NM_MULTICAST);
         SetAvailable(codec, !vban);
-        SetAvailable(kbps, opus);
-        more.enabled = opus;
+        for (NSControl* c in @[ kbps, loss, cplx, signal, rateMode ]) SetAvailable(c, opus);
+        dtx.enabled = opus;
 
         SetRowLabel(address, m == NM_UNICAST
                                  ? @"Address to push to, or blank to let receivers ask:"
@@ -1859,68 +2268,66 @@ static bool EditNetSend(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         [packet refreshReadout];
         const int frames = net::FramesPerPacketFor(cd, kDefaultRate, packet.value);
         const int rateKbps = net::NetCodecKbps(cd, kDefaultRate, kbps.value);
+        opusNote.stringValue = opus ? NS(NetOpusNoteText(loss.value, IsOn(dtx))) : @"";
+        opusNote.hidden = !opus;
+        // The Opus sentence of this note summed up a dialog that was out of
+        // sight. Its settings are on screen now, with a note of their own
+        // just above, so it is not said twice.
         note.stringValue = NS(NetSendNoteText(rateKbps, frames > 0 ? kDefaultRate / frames : 0,
-                                              vban, opus, c->e, m));
+                                              vban, false, b, m));
     };
-    void (^syncCopy)(void) = sync;
-    OnAction(protocol, syncCopy);
-    OnAction(mode, syncCopy);
-    OnAction(codec, syncCopy);
-    packet.onChange = syncCopy;
-    kbps.onChange = syncCopy;
-    syncCopy();
+    OnChange(d, protocol, sync);
+    OnChange(d, mode, sync);
+    OnChange(d, codec, sync);
+    OnChange(d, dtx, sync);
+    packet.onChange = sync;
+    kbps.onChange = sync;
+    loss.onChange = sync;
+    sync();
 
-    const bool ok = RunBlockDialog(d, parent, c, ^BOOL {
-        int p = 0;
-        if (!ReadPort(port, &p))
-        {
-            Refuse(d, port, L"Type a port from 1 to 65535, or leave it blank for "
-                            L"the usual one.");
-            return NO;
-        }
-        Block probe = c->e;
-        probe.netProtocol = PopupValue(protocol, NP_FASTROUTE);
-        probe.netMode = PopupValue(mode, NM_MULTICAST);
-        probe.netCodec = PopupValue(codec, net::NC_PCM16);
-        probe.netAddress = FieldText(address);
-        probe.netStreamName = FieldText(name);
-        probe.netPort = p;
-        probe.netPacketMs = packet.value;
-        probe.netOpusKbps = kbps.value;
-        probe.netTtl = ttl.value;
-        probe.enabled = IsOn(enabled);
-        if (!CheckNetSettings(d, probe, true, address)) return NO;
-        c->e = probe;
-        return YES;
-    });
-    sync = nil;
-    return ok;
+    return ^(Block& e, std::wstring& why) {
+        e.netProtocol = PopupValue(protocol, NP_FASTROUTE);
+        e.netMode = PopupValue(mode, NM_MULTICAST);
+        e.netCodec = PopupValue(codec, net::NC_PCM16);
+        e.netAddress = FieldText(address);
+        e.netStreamName = FieldText(name);
+        ReadPortField(port, e, why);
+        e.netPacketMs = packet.value;
+        e.netOpusKbps = kbps.value;
+        e.netOpusLossPct = loss.value;
+        e.netOpusComplexity = cplx.value;
+        e.netOpusSignal = PopupValue(signal, NOS_AUTO);
+        e.netOpusRateMode = PopupValue(rateMode, NOR_VBR);
+        e.netOpusDtx = IsOn(dtx);
+        e.netTtl = ttl.value;
+        e.enabled = IsOn(enabled);
+        CheckNetSettings(*cache, e, true, why);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Pitch shifter
 // ---------------------------------------------------------------------------
 
-static bool EditPitch(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildPitch(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Pitch Shifter Block"];
+    FRDialog* d = w.dialog;
     FRSlider* semis = [d addSlider:@"Semitones, whole notes up or down:"
                                min:kPitchSemitonesMin max:kPitchSemitonesMax
-                             value:c->e.pitchSemitones page:12 format:Unit(L" semitones")];
+                             value:b.pitchSemitones page:12 format:Unit(L" semitones")];
     FRSlider* cents = [d addSlider:@"Cents, the hundredths in between:"
                                min:kPitchCentsMin max:kPitchCentsMax
-                             value:c->e.pitchCents page:10 format:Unit(L" cents")];
+                             value:b.pitchCents page:10 format:Unit(L" cents")];
     NSPopUpButton* quality = AddIndexPopup(d, @"Quality, which is also the delay it adds:",
                                            kPitchQualityCount, PitchQualityName,
-                                           c->e.pitchQuality);
+                                           b.pitchQuality);
     NSTextField* summary = [d addNote:@""];
     [d addNote:@"Moving the pitch without moving the speed means working a window at a "
                @"time, and the block cannot say anything about a sound until it has a "
                @"whole window of it - so the delay is the window, and the quality setting "
                @"is really a choice of how much delay to spend. At no shift at all nothing "
                @"is built and nothing is delayed."];
-    NSButton* enabled = AddEnabled(d, c->e);
+    NSButton* enabled = AddEnabled(w, b);
 
     void (^sync)(void) = ^{
         summary.stringValue = NS(PitchSummaryText(semis.value, cents.value,
@@ -1928,48 +2335,52 @@ static bool EditPitch(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     };
     semis.onChange = sync;
     cents.onChange = sync;
-    OnAction(quality, sync);
+    OnChange(d, quality, sync);
     sync();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.pitchSemitones = semis.value;
-        c->e.pitchCents = cents.value;
-        c->e.pitchQuality = PopupValue(quality, PQ_BEST);
-        c->e.enabled = IsOn(enabled);
-        return YES;
-    });
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.pitchSemitones = semis.value;
+        e.pitchCents = cents.value;
+        e.pitchQuality = PopupValue(quality, PQ_BEST);
+        e.enabled = IsOn(enabled);
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Audio interface blocks (the Windows build's ASIO blocks)
 //
-// One dialog for both directions, because the questions are the same and only
+// One window for both directions, because the questions are the same and only
 // the word changes: which interface, and which two of its channels.
 //
 // On Windows the buffer size and the rate were the driver's, changed in its
 // own control panel. A Mac keeps them on the device, so they are offered here
 // directly, from what the device says it will accept, and set on it the
 // moment they are chosen - exactly as the control panel would have. They are
-// not part of the block: they belong to the interface, and every application
-// using it sees the change. Audio MIDI Setup is still a button away for the
-// rest of an interface's settings - its clock source, its formats.
+// not part of the block: they belong to the interface, every application
+// using it sees the change, and Command-Z here does not take them back.
+// Audio MIDI Setup is still a button away for the rest of an interface's
+// settings - its clock source, its formats.
 // ---------------------------------------------------------------------------
 
 struct IfaceState
 {
-    bool input = true;
     std::vector<AudioEndpoint> devices;   // indexed by the popup's tags
     AsioFacts facts;
+    // The channels to offer as chosen: the block's, until a different
+    // interface is picked and they start again.
+    int wantL = 0, wantR = 1;
 };
 
-static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
+static FRReadFields BuildInterface(FRBlockWindow* w, const Block& b)
 {
-    Ctx c = MakeCtx(b, apply);
+    FRDialog* d = w.dialog;
+    __weak FRDialog* wd = d;
+    __weak FRBlockWindow* ww = w;
     auto st = std::make_shared<IfaceState>();
-    st->input = c->e.typeId == BT_INPUT_ASIO;
-    const bool input = st->input;
-    FRDialog* d = [[FRDialog alloc] initWithTitle:input ? @"Audio Interface Input Block"
-                                                        : @"Audio Interface Output Block"];
+    const bool input = b.typeId == BT_INPUT_ASIO;
+    st->wantL = input ? b.asioInLeft : b.asioOutLeft;
+    st->wantR = input ? b.asioInRight : b.asioOutRight;
 
     NSPopUpButton* device = [d addPopup:@"Audio interface:" items:@[] selected:-1];
     NSButton* again = [d makeButton:@"Look again" action:nil];
@@ -1982,8 +2393,8 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     NSPopUpButton* rate = [d addPopup:@"Sample rate:" items:@[] selected:-1];
     NSButton* midi = [d addButton:@"Audio MIDI Setup..." action:nil];
     NSTextField* note = [d addNote:@""];
-    FRSlider* vol = AddVolume(d, @"Volume:", c->e.volumePct);
-    NSButton* enabled = AddEnabled(d, c->e);
+    FRSlider* vol = AddVolume(w, @"Volume:", b.volumePct);
+    NSButton* enabled = AddEnabled(w, b);
 
     std::wstring (^deviceId)(void) = ^std::wstring {
         const int i = PopupValue(device, -1);
@@ -2026,8 +2437,6 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
 
     void (^fillChannels)(void) = ^{
         const std::vector<std::wstring>& names = input ? st->facts.inNames : st->facts.outNames;
-        const int wantL = input ? c->e.asioInLeft : c->e.asioOutLeft;
-        const int wantR = input ? c->e.asioInRight : c->e.asioOutRight;
         // With nothing to say how many channels exist, a plain stereo pair is
         // offered, and a wider interface fills the list properly the moment
         // it is picked.
@@ -2040,9 +2449,10 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
                                                               : names[(size_t)i]));
             values.push_back(i);
         }
-        FillPopup(left, titles, values, (wantL >= 0 && wantL < count) ? wantL : 0);
-        FillPopup(right, titles, values, (wantR >= 0 && wantR < count) ? wantR
-                                                                        : std::min(1, count - 1));
+        FillPopup(left, titles, values,
+                  (st->wantL >= 0 && st->wantL < count) ? st->wantL : 0);
+        FillPopup(right, titles, values,
+                  (st->wantR >= 0 && st->wantR < count) ? st->wantR : std::min(1, count - 1));
     };
 
     // The sizes worth offering are the powers of two the device accepts, and
@@ -2126,12 +2536,12 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         if (!id.empty()) AsioQueryDriver(id, &st->facts);
     };
 
-    OnAction(device, ^{
+    OnChange(d, device, ^{
         query();
         // A different interface has different channels, so the choices start
         // again rather than keeping numbers that meant something on the last.
-        if (input) { c->e.asioInLeft = 0; c->e.asioInRight = 1; }
-        else       { c->e.asioOutLeft = 0; c->e.asioOutRight = 1; }
+        st->wantL = 0;
+        st->wantR = 1;
         fillChannels();
         fillClock();
         updateNote();
@@ -2139,15 +2549,18 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     OnAction(again, ^{
         fillDevices(deviceId(), deviceName());
         query();
+        st->wantL = PopupValue(left, st->wantL);
+        st->wantR = PopupValue(right, st->wantR);
         fillChannels();
         fillClock();
         updateNote();
-        [d.window makeFirstResponder:device];
+        [wd.window makeFirstResponder:device];
     });
 
     // Set on the device as soon as it is chosen, as the control panel did, and
     // then asked again: what the device settled on is what is shown, which is
-    // not always what was asked for.
+    // not always what was asked for. A refusal is said in the note line, not
+    // in a box.
     void (^setClock)(bool) = ^(bool isRate) {
         const std::wstring id = deviceId();
         if (id.empty()) return;
@@ -2156,8 +2569,7 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
             ? AsioSetRate(id, PopupValue(rate, st->facts.rate), &err)
             : AsioSetBufferFrames(id, PopupValue(bufferSize, st->facts.bufferFrames), &err);
         if (!ok)
-            ShowAlert(d.window, NS(err.empty() ? std::wstring(L"The interface refused the change.")
-                                               : err), YES);
+            [ww tell:err.empty() ? std::wstring(L"The interface refused the change.") : err];
         query();
         fillClock();
         updateNote();
@@ -2170,7 +2582,7 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
         if (!id.empty()) AsioShowControlPanel(id);
     });
 
-    fillDevices(c->e.deviceId, c->e.deviceName);
+    fillDevices(b.deviceId, b.deviceName);
     // The interface named in the block is asked about straight away, because
     // it is already this block's interface.
     query();
@@ -2178,48 +2590,84 @@ static bool EditInterface(NSWindow* parent, Block& b, const BlockApplyFn& apply)
     fillClock();
     updateNote();
 
-    return RunBlockDialog(d, parent, c, ^BOOL {
-        c->e.deviceId = deviceId();
-        c->e.deviceName = deviceName();
+    return ^(Block& e, std::wstring& why) {
+        (void)why;
+        e.deviceId = deviceId();
+        e.deviceName = deviceName();
         const int l = PopupValue(left, 0);
         const int r = PopupValue(right, 1);
-        if (input) { c->e.asioInLeft = l;  c->e.asioInRight = r; }
-        else       { c->e.asioOutLeft = l; c->e.asioOutRight = r; }
-        c->e.enabled = IsOn(enabled);
-        c->e.volumePct = vol.value;
-        return YES;
-    });
+        if (input) { e.asioInLeft = l;  e.asioInRight = r; }
+        else       { e.asioOutLeft = l; e.asioOutRight = r; }
+        e.enabled = IsOn(enabled);
+        e.volumePct = vol.value;
+    };
 }
 
 // ---------------------------------------------------------------------------
 // The way in
 // ---------------------------------------------------------------------------
 
-bool EditBlockParams(NSWindow* parent, Block& b, BlockApplyFn apply)
+static FRBuildFn BuilderFor(const std::wstring& t)
 {
-    const std::wstring& t = b.typeId;
-    if (t == BT_INPUT_APP)                              return EditApplication(parent, b, apply);
-    if (t == BT_INPUT_STREAM)                           return EditStream(parent, b, apply);
-    if (t == BT_INPUT_SYSTEM)                           return EditSystem(parent, b, apply);
-    if (t == BT_INPUT_ASIO || t == BT_OUT_ASIO)         return EditInterface(parent, b, apply);
-    if (t == BT_INPUT_DEVICE || t == BT_OUTPUT_DEVICE)  return EditDevice(parent, b, apply);
-    if (t == BT_EFFECT_GAIN)                            return EditGain(parent, b, apply);
-    if (t == BT_FX_SPEEX || t == BT_FX_RNNOISE)         return EditDenoise(parent, b, apply);
-    if (t == BT_FX_TONE)                                return EditTone(parent, b, apply);
-    if (t == BT_FX_PARA)                                return EditParametric(parent, b, apply);
-    if (t == BT_FX_EQ10)                                return EditEq10(parent, b, apply);
-    if (t == BT_FX_CHANNELS)                            return EditChannels(parent, b, apply);
-    if (t == BT_FX_COMP)                                return EditCompressor(parent, b, apply);
-    if (t == BT_FX_GATE)                                return EditGate(parent, b, apply);
-    if (t == BT_FX_LIMIT)                               return EditLimiter(parent, b, apply);
-    if (t == BT_FX_PITCH)                               return EditPitch(parent, b, apply);
-    if (t == BT_INPUT_NET)                              return EditNetReceive(parent, b, apply);
-    if (t == BT_OUT_NET)                                return EditNetSend(parent, b, apply);
-    if (t == BT_FX_NORM)                                return EditNormaliser(parent, b, apply);
-    if (t == BT_FX_BUFFER)                              return EditBuffer(parent, b, apply);
-    if (t == BT_FX_CLIPMON)                             return EditClipMonitor(parent, b, apply);
-    if (t == BT_FX_PLUGIN)                              return EditPluginBlock(parent, b, apply);
-    if (t == BT_OUT_RECORDER)                           return EditRecorder(parent, b, apply);
-    ShowAlert(parent, @"This block has no parameters.", NO);
-    return false;
+    if (t == BT_INPUT_APP)                              return BuildApplication;
+    if (t == BT_INPUT_STREAM)                           return BuildStream;
+    if (t == BT_INPUT_SYSTEM)                           return BuildSystem;
+    if (t == BT_INPUT_ASIO || t == BT_OUT_ASIO)         return BuildInterface;
+    if (t == BT_INPUT_DEVICE || t == BT_OUTPUT_DEVICE)  return BuildDevice;
+    if (t == BT_EFFECT_GAIN)                            return BuildGain;
+    if (t == BT_FX_SPEEX || t == BT_FX_RNNOISE)         return BuildDenoise;
+    if (t == BT_FX_TONE)                                return BuildTone;
+    if (t == BT_FX_PARA)                                return BuildParametric;
+    if (t == BT_FX_EQ10)                                return BuildEq10;
+    if (t == BT_FX_CHANNELS)                            return BuildChannels;
+    if (t == BT_FX_COMP)                                return BuildCompressor;
+    if (t == BT_FX_GATE)                                return BuildGate;
+    if (t == BT_FX_LIMIT)                               return BuildLimiter;
+    if (t == BT_FX_PITCH)                               return BuildPitch;
+    if (t == BT_INPUT_NET)                              return BuildNetReceive;
+    if (t == BT_OUT_NET)                                return BuildNetSend;
+    if (t == BT_FX_NORM)                                return BuildNormaliser;
+    if (t == BT_FX_BUFFER)                              return BuildBuffer;
+    if (t == BT_FX_CLIPMON)                             return BuildClipMonitor;
+    if (t == BT_FX_PLUGIN)                              return BuildPluginParams;
+    if (t == BT_OUT_RECORDER)                           return BuildRecorder;
+    return nullptr;
+}
+
+void OpenBlockParams(NSWindow* near, int sessionId, unsigned int blockUid)
+{
+    NSString* key = WindowKey(sessionId, blockUid);
+    if (FRBlockWindow* open = OpenWindows()[key])
+    {
+        [open.dialog.window makeKeyAndOrderFront:nil];
+        return;
+    }
+
+    Session* s = g_store.ById(sessionId);
+    Block* b = s ? FindBlockByUid(*s, blockUid) : nullptr;
+    if (!b) return;
+    const FRBuildFn build = BuilderFor(b->typeId);
+    if (!build)
+    {
+        ShowAlert(near, @"This block has no parameters.", NO);
+        return;
+    }
+
+    FRBlockWindow* w = [[FRBlockWindow alloc] initWithSession:sessionId uid:blockUid
+                                                         build:build];
+    OpenWindows()[key] = w;
+    [w openNear:near];
+}
+
+void CloseBlockParams(int sessionId)
+{
+    // A copy, since each window takes itself out of the map as it closes.
+    for (FRBlockWindow* w in [OpenWindows().allValues copy])
+        if (w.sessionId == sessionId) [w close];
+}
+
+void SyncBlockParams(int sessionId)
+{
+    for (FRBlockWindow* w in [OpenWindows().allValues copy])
+        if (w.sessionId == sessionId) [w sync];
 }

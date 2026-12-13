@@ -1,9 +1,9 @@
 #pragma once
 // ---------------------------------------------------------------------------
-// The words the block parameter dialogs say
+// The words the block parameters windows say
 //
-// Every slider in a block's dialog says what it is set to - "hard left",
-// "+3 dB, worked out", "10 ms asked, 350 frames (7.2 ms)" - and most dialogs
+// Every slider in a block's window says what it is set to - "hard left",
+// "+3 dB, worked out", "10 ms asked, 350 frames (7.2 ms)" - and most windows
 // have a note under them that changes with the settings. The wording is the
 // Windows build's, and it is what a screen reader user actually hears, so it
 // is kept here, apart from the AppKit code, where the harness can check it
@@ -339,6 +339,79 @@ inline std::wstring AsioChannelText(int index, const std::wstring& name)
 {
     if (name.empty()) return FormatW(L"Channel %d", index + 1);
     return FormatW(L"%d. %s", index + 1, name.c_str());
+}
+
+// ---- the live window --------------------------------------------------------
+
+// "Microphone — Podcast": which block, in which session, so that VoiceOver
+// says what a window is for when it is switched to, and two Gain blocks' windows
+// are not both called "Gain".
+inline std::wstring BlockWindowTitle(const std::wstring& blockName,
+                                     const std::wstring& sessionName)
+{
+    if (sessionName.empty()) return blockName;
+    return blockName + L" \x2014 " + sessionName;
+}
+
+// What Command-Z says it will undo, from the name of the control that was
+// changed: "Threshold, below which the gate shuts" becomes "Threshold". The
+// first clause is the name; the rest explains it, and an Edit menu item that
+// long would be read out in full every time the menu was opened. A name that
+// is still long, or none at all, is simply "Change".
+inline std::wstring UndoNameFor(const std::wstring& controlName)
+{
+    std::wstring n = controlName;
+    const size_t comma = n.find(L',');
+    if (comma != std::wstring::npos) n.erase(comma);
+    n = Trim(n);
+    while (!n.empty() && (n.back() == L':' || n.back() == L'.')) n.pop_back();
+    n = Trim(n);
+    if (n.empty() || n.size() > 32) return L"Change";
+    return n;
+}
+
+// A port field: blank is the protocol's own default, written as 0. False for
+// anything that is not a port at all, which is left unapplied.
+inline bool ParsePort(const std::wstring& text, int* port)
+{
+    const std::wstring t = Trim(text);
+    if (t.empty()) { *port = 0; return true; }
+    if (t.size() > 5) return false;
+    int v = 0;
+    for (wchar_t ch : t)
+    {
+        if (ch < L'0' || ch > L'9') return false;
+        v = v * 10 + (ch - L'0');
+    }
+    if (v < 1 || v > 65535) return false;
+    *port = v;
+    return true;
+}
+
+inline std::wstring BadPortText(const std::wstring& typed)
+{
+    return FormatW(L"%s is not a port, so the port is still the one it was. Type "
+                   L"a port from 1 to 65535, or leave it blank for the usual one.",
+                   Trim(typed).c_str());
+}
+
+// Said when a window is changed, not when a recording fails to start, which is
+// both later and further from the cause. Not a refusal: the recorder makes the
+// folder when it first writes a file, and a folder on a drive that is not
+// plugged in at the moment is a legitimate thing to want.
+inline std::wstring FolderMissingText(const std::wstring& dir)
+{
+    return FormatW(L"%s does not exist at the moment. It is made when the first "
+                   L"file is written there.", dir.c_str());
+}
+
+// An Application block pointed at a list with nothing ticked in it.
+inline const wchar_t* NoAppTickedText()
+{
+    return L"No application is ticked, so this block will not start. Tick one or "
+           L"more in the list, or use Add Application to name one that is not "
+           L"playing anything yet. You can also point this block at whatever is in "
+           L"front instead, which needs no list at all.";
 }
 
 }  // namespace blocktext
