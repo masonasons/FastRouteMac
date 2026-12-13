@@ -26,9 +26,9 @@ These blocks can be placed in whatever order you want. For instance, if you want
 
 Use Command-Up Arrow and Command-Down Arrow to move blocks. If a session is running, you hear the change immediately.
 
-Press Return on a block in the blocks list to open its parameters dialog. Press Space to switch that block on or off.
+Press Return on a block in the blocks list to open its parameters window. Press Space to switch that block on or off.
 
-In a parameters dialog, Up Arrow and Page Up raise a slider and Down Arrow and Page Down lower it, and each slider reads out what it's actually set to, like 250 Hz or hard left or -6 dB, rather than a percentage of how far along it is. Command-Shift-A applies your changes without closing the dialog, so you can hear them and keep adjusting.
+A parameters window has no OK or Apply button: every change takes effect as you make it, so in a running session you hear it straight away, and it is saved as you go. Command-Z undoes a change, and Escape or Command-W closes the window. You can leave it open beside the session window and keep adjusting while you listen. Up Arrow and Page Up raise a slider and Down Arrow and Page Down lower it, and each slider reads out what it's actually set to, like 250 Hz or hard left or -6 dB, rather than a percentage of how far along it is.
 
 Press Shift-F10, or VoiceOver's VO-Shift-M, on a block to get its other options, such as setting a global hotkey to switch that block on or off.
 
@@ -44,6 +44,6 @@ FastRoute keeps its settings in your Library folder, under Application Support/F
 
 Outside the session window, in the sessions list, Shift-F10 or VO-Shift-M on a session lets you change things like whether it runs when FastRoute starts. Command-R in the sessions list runs the selected session.
 
-Press Command-comma to open Settings.
+Press Command-comma to open Settings. As in any Mac app, settings take effect as soon as you change them; there's nothing to confirm.
 
 You can hide FastRoute to the menu bar with Command-H. The default global hotkey to bring it back, and hide it again, is Shift-Option-Command-R. It isn't Control-Option-R as on Windows, because Control and Option together are VoiceOver's own keys.

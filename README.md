@@ -127,7 +127,7 @@ is Return.
 | Key | Action |
 |-----|--------|
 | Return (library) | Add the selected library block to the end of the session |
-| Return (blocks) | Edit the selected block's parameters |
+| Return (blocks) | Open the selected block's parameters window |
 | Space | Switch the selected block on or off |
 | Delete | Remove the selected block |
 | Command-Up / Down | Move the selected block |
@@ -141,12 +141,22 @@ is Return.
 | F2 | Name the block |
 | Escape | Close the window |
 
-### Sliders
+### Parameters windows and sliders
 
-Up and Page Up raise, Down and Page Down lower, Home and End go to the ends.
-VoiceOver's own increment and decrement do the same. Every slider reads its
-value in the words beside it. **Command-Shift-A** is Apply in every block's
-dialog.
+Return on a block opens its parameters in a window of its own, beside the
+session window. There is no OK, Apply or Cancel - this is a Mac application:
+every change takes effect as you make it (heard at once in a running session)
+and is saved; **Command-Z** undoes a change; **Escape** or **Command-W** closes
+the window. The windows are not modal, so you can keep one open while you work
+in the session window, and one block's window stays with that block however
+the list is rearranged. Settings works the same way.
+
+In the sliders, Up and Page Up raise, Down and Page Down lower, Home and End
+go to the ends. VoiceOver's own increment and decrement do the same. Every
+slider reads its value in the words beside it.
+
+Questions that create or confirm something - a new session's name, a hotkey,
+a scheduled event - are sheets with their buttons named for what they do.
 
 ## Hiding to the menu bar
 
