@@ -13,3 +13,13 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+fr_test(test_coreaudio test_coreaudio.cpp)
+
+# Opens the default output device and renders silence through it, so it is
+# not run by ctest. Run it by hand: build/tests/live_render
+add_executable(live_render live_render.cpp harness.cpp)
+target_link_libraries(live_render PRIVATE fastroute_core)
+target_include_directories(live_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if (FASTROUTE_ALLOW_UNRESOLVED)
+    target_link_options(live_render PRIVATE -Wl,-undefined,dynamic_lookup)
+endif()
