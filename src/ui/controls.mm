@@ -24,6 +24,12 @@ std::wstring WS(NSString* s)
 // FRSlider
 // ---------------------------------------------------------------------------
 
+@interface FRSlider ()
+// Set by an FRDialog, so a live window hears about every change without the
+// caller's own onChange having to pass it on.
+@property (nonatomic, copy) void (^changeHook)(void);
+@end
+
 @implementation FRSlider
 {
     NSString* _text;
@@ -70,6 +76,7 @@ std::wstring WS(NSString* s)
 {
     [self refreshReadout];
     if (_onChange) _onChange();
+    if (_changeHook) _changeHook();
 }
 
 - (void)refreshReadout
@@ -455,6 +462,7 @@ std::wstring WS(NSString* s)
     tv.string = self.stringValue;
     _stepper.intValue = v;
     NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification);
+    if (self.action) [self sendAction:self.action to:self.target];
     return YES;
 }
 @end
@@ -479,6 +487,17 @@ std::wstring WS(NSString* s)
     NSView* _firstControl;
     BOOL _running;
     NSButton* _okButton;
+    BOOL _live;                   // shown with showLive:
+    NSTimer* _pending;            // a coalesced onChange waiting to run
+    NSUndoManager* _undo;
+}
+
+// The live windows on screen. A live window is nobody's local variable, so
+// this is what keeps its dialog alive until it closes.
+static NSMutableSet<FRDialog*>* LiveDialogs()
+{
+    static NSMutableSet<FRDialog*>* set = [NSMutableSet set];
+    return set;
 }
 
 - (instancetype)initWithTitle:(NSString*)title
@@ -488,7 +507,8 @@ std::wstring WS(NSString* s)
         _targets = [NSMutableArray array];
         _okTitle = @"OK";
         _cancelTitle = @"Cancel";
-        _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 520, 200)
+        _undo = [[NSUndoManager alloc] init];
+        _window = [[FRWindow alloc] initWithContentRect:NSMakeRect(0, 0, 520, 200)
                                               styleMask:NSWindowStyleMaskTitled |
                                                         NSWindowStyleMaskClosable
                                                 backing:NSBackingStoreBuffered
@@ -522,6 +542,19 @@ std::wstring WS(NSString* s)
 - (void)noteControl:(NSView*)v
 {
     if (!_firstControl) _firstControl = v;
+}
+
+// Every control the dialog makes reports its changes here, so a live window's
+// onChange hears of them. Harmless in a modal dialog, which has no onChange.
+- (void)hook:(NSControl*)c
+{
+    c.target = self;
+    c.action = @selector(controlChanged:);
+}
+
+- (void)controlChanged:(id)sender
+{
+    [self noteChange];
 }
 
 - (NSTextField*)labelFor:(NSString*)text
@@ -595,6 +628,8 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     [readout.widthAnchor constraintGreaterThanOrEqualToConstant:110].active = YES;
     s.readout = readout;
     s.value = v;
+    __weak FRDialog* wself = self;
+    s.changeHook = ^{ [wself noteChange]; };
     [self addLabelled:label control:s extra:readout];
     return s;
 }
@@ -603,6 +638,7 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 {
     NSButton* b = [NSButton checkboxWithTitle:label target:nil action:nil];
     b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    [self hook:b];
     [self addLabelled:@"" control:b extra:nil];
     return b;
 }
@@ -623,6 +659,7 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
         }
     }
     if (selected >= 0 && selected < p.numberOfItems) [p selectItemAtIndex:selected];
+    [self hook:p];
     [self addLabelled:label control:p extra:nil];
     return p;
 }
@@ -631,6 +668,10 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 {
     NSTextField* t = [NSTextField textFieldWithString:value ? value : @""];
     [t.widthAnchor constraintGreaterThanOrEqualToConstant:260].active = YES;
+    // On Return, and when the focus leaves: a live window takes what was
+    // typed once it is finished rather than at every keystroke.
+    t.cell.sendsActionOnEndEditing = YES;
+    [self hook:t];
     [self addLabelled:label control:t extra:nil];
     return t;
 }
@@ -639,6 +680,8 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 {
     NSSecureTextField* t = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
     t.stringValue = value ? value : @"";
+    t.cell.sendsActionOnEndEditing = YES;
+    [self hook:t];
     [t.widthAnchor constraintGreaterThanOrEqualToConstant:260].active = YES;
     [self addLabelled:label control:t extra:nil];
     return t;
@@ -656,6 +699,8 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     t.formatter = f;
     t.intValue = v;
     [t.widthAnchor constraintEqualToConstant:80].active = YES;
+    t.cell.sendsActionOnEndEditing = YES;
+    [self hook:t];
     NSStepper* st = [[NSStepper alloc] initWithFrame:NSZeroRect];
     st.minValue = lo;
     st.maxValue = hi;
@@ -670,7 +715,8 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     FRBlockTarget* tgt = [FRBlockTarget new];
     __weak NSTextField* wt = t;
     __weak NSStepper* ws = st;
-    tgt.block = ^{ wt.intValue = ws.intValue; };
+    __weak FRDialog* wd = self;
+    tgt.block = ^{ wt.intValue = ws.intValue; [wd noteChange]; };
     st.target = tgt;
     st.action = @selector(fire:);
     [_targets addObject:tgt];
@@ -698,8 +744,8 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     }
     // Radios sharing an action in one superview are a group: choosing one
     // clears the others, and VoiceOver reads them as "1 of 3".
-    __weak NSArray* weakOut = out;
-    tgt.block = ^{ (void)weakOut; };
+    __weak FRDialog* wd = self;
+    tgt.block = ^{ [wd noteChange]; };
     [_stack addArrangedSubview:group];
     [group setCustomSpacing:0 afterView:group.arrangedSubviews.lastObject];
     if (out.count) [self noteControl:out[0]];
@@ -856,16 +902,125 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 
 - (BOOL)windowShouldClose:(NSWindow*)sender
 {
+    if (_live) return YES;              // nothing to cancel: it is all applied
     [self cancel];
     return NO;
 }
 
-- (BOOL)runModal:(NSWindow*)parent
+- (NSUndoManager*)windowWillReturnUndoManager:(NSWindow*)window
+{
+    return _undo;
+}
+
+- (NSUndoManager*)undoManager { return _undo; }
+
+// ---- live -------------------------------------------------------------------
+
+- (void)noteChange
+{
+    if (!_onChange) return;
+    [_pending invalidate];
+    // A pause long enough that a run of arrow presses or a drag becomes one
+    // change, short enough that the change is heard as the key is let go.
+    __weak FRDialog* ws = self;
+    _pending = [NSTimer timerWithTimeInterval:0.15 repeats:NO block:^(NSTimer*) {
+        [ws flushChange];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_pending forMode:NSRunLoopCommonModes];
+}
+
+- (void)flushChange
+{
+    if (!_pending) return;
+    [_pending invalidate];
+    _pending = nil;
+    if (_onChange) _onChange();
+}
+
+- (void)showLive:(NSWindow*)near
+{
+    _live = YES;
+    ((FRWindow*)_window).escapeCloses = YES;
+    [_window layoutIfNeeded];
+    NSSize fit = _stack.fittingSize;
+    [_window setContentSize:NSMakeSize(MAX(fit.width, 500), fit.height)];
+    if (near && near.visible)
+    {
+        // Beside the window it belongs to, a little down and across, so both
+        // can be seen and neither hides the other's title.
+        NSRect nf = near.frame;
+        [_window setFrameTopLeftPoint:NSMakePoint(NSMinX(nf) + 40, NSMaxY(nf) - 40)];
+    }
+    else [_window center];
+    NSView* focus = _initialFocus ? _initialFocus : _firstControl;
+    if (focus) _window.initialFirstResponder = focus;
+    [LiveDialogs() addObject:self];
+    [_window makeKeyAndOrderFront:nil];
+}
+
+- (void)closeLive
+{
+    if (_live && _window.visible) [_window performClose:nil];
+}
+
+- (void)windowWillClose:(NSNotification*)n
+{
+    if (!_live) return;
+    [self flushChange];
+    if (_onClose) _onClose();
+    _onChange = nil;
+    _onClose = nil;
+    [_undo removeAllActions];
+    // Let go on the next turn, not now: this is the dialog's own delegate
+    // method, and dropping the last reference here would free it mid-call.
+    FRDialog* me = self;
+    PostToMain([me] {
+        [me->_targets removeAllObjects];
+        me->_window.delegate = nil;
+        [LiveDialogs() removeObject:me];
+    });
+}
+
+- (void)removeAllRows
+{
+    for (NSView* v in [_stack.arrangedSubviews copy])
+    {
+        [_stack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    _firstControl = nil;
+}
+
+- (void)fitWindow
+{
+    [_window layoutIfNeeded];
+}
+
+- (void)prepareModal
 {
     [self addButtons];
     [_window layoutIfNeeded];
     NSSize fit = _stack.fittingSize;
     [_window setContentSize:NSMakeSize(MAX(fit.width, 500), fit.height)];
+    NSView* focus = _initialFocus ? _initialFocus : _firstControl;
+    if (focus) _window.initialFirstResponder = focus;
+}
+
+- (void)finishModal
+{
+    // Closed, not just hidden, so it leaves the Window menu and cannot be
+    // brought back with its buttons still pointing at the caller's locals; and
+    // the blocks the dialog was keeping are let go, which is what lets the
+    // dialog itself go.
+    [_window orderOut:nil];
+    _window.delegate = nil;
+    [_window close];
+    [_targets removeAllObjects];
+}
+
+- (BOOL)runModal:(NSWindow*)parent
+{
+    [self prepareModal];
     if (parent && parent.visible)
     {
         NSRect pf = parent.frame, wf = _window.frame;
@@ -875,20 +1030,29 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     }
     else [_window center];
 
-    NSView* focus = _initialFocus ? _initialFocus : _firstControl;
-    if (focus) _window.initialFirstResponder = focus;
     _running = YES;
     NSModalResponse r = [NSApp runModalForWindow:_window];
     _running = NO;
-    // Closed, not just hidden, so it leaves the Window menu and cannot be
-    // brought back with its buttons still pointing at the caller's locals; and
-    // the blocks the dialog was keeping are let go, which is what lets the
-    // dialog itself go.
-    [_window orderOut:nil];
-    _window.delegate = nil;
-    [_window close];
-    [_targets removeAllObjects];
+    [self finishModal];
     if (parent && parent.visible) [parent makeKeyAndOrderFront:nil];
+    return r == NSModalResponseOK;
+}
+
+- (BOOL)runSheet:(NSWindow*)parent
+{
+    // No window to hang it on - hidden to the menu bar, or one that already
+    // has a sheet - and it is a window of its own instead.
+    if (!parent || !parent.visible || parent.attachedSheet) return [self runModal:parent];
+
+    [self prepareModal];
+    _running = YES;
+    [parent beginSheet:_window completionHandler:nil];
+    // Run modally for the sheet, so that the caller gets its answer back the
+    // way it would from runModal: - one line, no completion handler.
+    NSModalResponse r = [NSApp runModalForWindow:_window];
+    _running = NO;
+    [parent endSheet:_window];
+    [self finishModal];
     return r == NSModalResponseOK;
 }
 @end
@@ -1006,16 +1170,23 @@ void InfoBox(WindowHandle owner, const std::wstring& msg)
     return NO;
 }
 
+// A window with no removal stack - a live parameters window - undoes through
+// its undo manager like any other Mac window.
+- (BOOL)usesUndoManager
+{
+    return [self editingText] || !_removalUndo;
+}
+
 - (void)undo:(id)sender
 {
-    if ([self editingText]) { [self.undoManager undo]; return; }
+    if ([self usesUndoManager]) { [self.undoManager undo]; return; }
     if (_removalUndo && [_removalUndo removalUndoTitle]) [_removalUndo undoRemoval];
     else NSBeep();
 }
 
 - (void)redo:(id)sender
 {
-    if ([self editingText]) { [self.undoManager redo]; return; }
+    if ([self usesUndoManager]) { [self.undoManager redo]; return; }
     if (_removalUndo && [_removalUndo removalRedoTitle]) [_removalUndo redoRemoval];
     else NSBeep();
 }
@@ -1025,7 +1196,7 @@ void InfoBox(WindowHandle owner, const std::wstring& msg)
     if (item.action == @selector(undo:) || item.action == @selector(redo:))
     {
         const BOOL isUndo = item.action == @selector(undo:);
-        if ([self editingText])
+        if ([self usesUndoManager])
         {
             NSUndoManager* um = self.undoManager;
             item.title = isUndo ? (um.undoMenuItemTitle ?: @"Undo")

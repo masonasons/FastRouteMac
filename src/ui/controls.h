@@ -18,7 +18,8 @@
 //    says.
 //  * A read-only field that a screen reader has to be able to walk a line at
 //    a time is an NSTextView (FRReadout), not a label.
-//  * Return is OK, Escape is Cancel, and Apply is Command+Shift+A.
+//  * See "three ways to put it on screen" below: live windows with no buttons,
+//    sheets with buttons named for their action, Return and Escape as usual.
 //
 // FRDialog lays out one control per row, top to bottom, with the label on the
 // left - the order VoiceOver walks it in is the order it reads on screen.
@@ -129,10 +130,58 @@
 // The control that has focus when the dialog opens. The first control if nil.
 @property (nonatomic, weak) NSView* initialFocus;
 
+// ---- three ways to put it on screen --------------------------------------
+//
+// FastRoute follows the Mac's conventions rather than Windows' OK/Apply/Cancel:
+//
+//  * showLive: - a window that edits something in place. No buttons: every
+//    change takes effect as it is made (onChange), Command-Z undoes, and
+//    Escape or Command-W closes it. Block parameters and Settings work this
+//    way. Non-modal: the windows underneath stay usable.
+//  * runSheet: - a question that creates or confirms something: a name, a
+//    hotkey, a scheduled event. A sheet on `parent`, with its buttons named
+//    for what they do (okTitle "Create", "Save"; cancelTitle "Cancel").
+//    Return is the action, Escape is Cancel. Synchronous, like runModal.
+//  * runModal: - the same as a sheet but in a window of its own, for when
+//    there is no window to attach a sheet to.
+
 // Modal, over `parent` (which may be nil). YES for OK, NO for Cancel.
 - (BOOL)runModal:(NSWindow*)parent;
-// Ends a running modal dialog from code, as OK (YES) or Cancel (NO).
+// As runModal:, but as a sheet on `parent` when it is on screen (and a window
+// of its own otherwise). YES for the action button, NO for Cancel.
+- (BOOL)runSheet:(NSWindow*)parent;
+// Ends a running modal dialog or sheet from code, as OK (YES) or Cancel (NO).
 - (void)endWith:(BOOL)ok;
+
+// ---- live windows ---------------------------------------------------------
+
+// Called after the user changes something, coalesced: a run of slider steps
+// or keystrokes becomes one call a moment after they stop (and one more as
+// the window closes, if a change is still pending). Read the fields and put
+// them into effect here - the one place they are read, as onCommit was.
+@property (nonatomic, copy) void (^onChange)(void);
+// Called once, as the window closes for any reason (after any pending
+// onChange has run).
+@property (nonatomic, copy) void (^onClose)(void);
+// Every control made by the add... methods tells onChange about itself:
+// sliders, checkboxes, popups, radios, number fields, and text fields (on
+// Return or when the focus leaves). A control whose target and action the
+// caller sets itself is the caller's to report, with noteChange.
+- (void)noteChange;
+// Runs a pending onChange now rather than after the pause.
+- (void)flushChange;
+// Shows the window, non-modal, near `near` (which may be nil), and keeps the
+// dialog alive until it closes. The window's undo manager is the dialog's
+// own `undoManager`: register undo actions on it as changes are made, and
+// Command-Z in this window undoes them.
+- (void)showLive:(NSWindow*)near;
+@property (nonatomic, readonly) NSUndoManager* undoManager;
+// Closes a live window from code (its block was removed, say).
+- (void)closeLive;
+// Empties the window, so that its rows can be built again from scratch - an
+// undo that changes which controls make sense, say. The caller then adds the
+// rows again; focus is not moved.
+- (void)removeAllRows;
 @end
 
 // ---- small helpers --------------------------------------------------------
