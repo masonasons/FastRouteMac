@@ -6,19 +6,23 @@
 // ---------------------------------------------------------------------------
 // Updating itself
 //
-// FastRoute is portable: a folder with the exe in it and the settings beside
-// it, which is also what makes updating simple. The continuous build replaces
-// one release, tagged "latest", on every push, and this looks at that release
-// and unpacks it over the folder it is running from. Nothing is installed and
-// nothing in the registry is touched.
+// The continuous build replaces one release, tagged "latest", on every push,
+// and this looks at that release and puts it in place of the copy that is
+// running. The Mac build publishes to a repository of its own, so the two
+// platforms' releases never get in each other's way; updater.cpp names it, the
+// tag and the zip, once each.
 //
-// Settings are left alone by that, because they are not in the zip: the only
-// things it contains are the exe and the documentation, so sessions.json and
-// the rest survive being copied over.
+// On Windows FastRoute is a folder with the exe in it, unpacked over itself.
+// Here it is FastRoute.app, and the whole bundle is replaced: the zip holds
+// FastRoute.app and the documentation and nothing else.
+//
+// Settings are left alone by that, because they are not in the bundle: they
+// live in ~/Library/Application Support/FastRoute, or beside the bundle in
+// portable mode, and neither is touched.
 //
 // Every call that talks to the network blocks, and none of them may be made
-// from the UI thread. ShowCheckForUpdates is the exception - it is the UI
-// thread's entry point and starts its own.
+// from the UI thread. ShowCheckForUpdates (app.h) is the UI thread's entry
+// point and starts its own.
 // ---------------------------------------------------------------------------
 
 struct UpdateInfo
@@ -27,6 +31,7 @@ struct UpdateInfo
     std::wstring version;      // what the release says it is
     std::wstring commit;       // and which commit it was built from
     std::wstring zipUrl;
+    unsigned long long zipBytes = 0;   // the size the release gives, 0 unknown
     std::wstring notes;
     std::wstring error;        // empty unless the check itself failed
 };
@@ -36,47 +41,67 @@ UpdateInfo CheckForUpdates();
 
 // Fetches it to a temporary file. The callback is given bytes so far and the
 // total, which is zero when the server did not say, and returns false to give
-// up. Blocking.
+// up. `expectBytes` is the size the release advertised, when known: a file of
+// any other size, or one that does not begin "PK" the way every zip does, is
+// thrown away rather than kept - a proxy's error page saved as the update is
+// otherwise discovered only when it fails to unpack. Blocking.
 using UpdateProgressFn = std::function<bool(unsigned long long, unsigned long long)>;
 bool DownloadUpdate(const std::wstring& url, UpdateProgressFn progress,
-                    std::wstring* err);
+                    std::wstring* err, unsigned long long expectBytes = 0);
 
-// Unpacks the downloaded update over this copy and restarts it.
+// Where the download is kept between being fetched and being installed, and
+// after an install that held off.
+std::wstring UpdateZipPath();
+bool UpdateDownloaded();
+
+// Puts the downloaded update in place of this copy and restarts it.
+// Implemented in ui/updater_ui.mm, because it asks the question about running
+// sessions and quits the application; main thread only.
 //
 // `mayAsk` is whether a question may be put on screen: true for an update
 // somebody asked for, false for one installing itself quietly. Either way
 // nothing is changed until it is settled that FastRoute can actually exit,
-// because the script that replaces the exe cannot be called back once it has
-// started.
+// because the script that replaces the bundle cannot be called back once it
+// has started.
 //
 // False when it held off. The download is kept, so the next attempt has
 // nothing to fetch again.
 bool ApplyUpdate(bool mayAsk);
 
-// The script that does it, as text. One batch file: wait for process `pid`
-// (whose image is called `exeName`) to go, unpack `zip` into `tmp`, copy that
-// over `dir`, tidy up, start `dir`\\`exeName` again and delete itself.
+// The parts of that which do not need a window, in the order ApplyUpdate uses
+// them.
+//
+// Whether the bundle can be replaced at all: its folder has to be writable,
+// which /Applications is for an administrator and is not for a standard
+// account, and is not for a copy macOS is running translocated out of
+// Downloads. Asked before anything else so that nobody agrees to stop their
+// sessions for an update that cannot go in.
+bool CanReplaceBundle(std::wstring* err);
+// Unpacks the download into a temporary folder, checks that it holds
+// FastRoute.app, writes the script and starts it, detached, waiting for this
+// process to go. After this returns true the application must quit.
+bool LaunchUpdateScript(std::wstring* err);
+
+// The script that does it, as text: a /bin/sh script that waits for process
+// `pid` to go, moves the bundle at `app` aside, moves `tmp`/FastRoute.app into
+// its place (putting the old one back if that fails), removes the old one,
+// refreshes a docs folder beside the bundle if there is one, clears the
+// quarantine flag, deletes the download and the unpacked folder, starts `app`
+// again with `openCmd` and deletes itself. If the process has not gone after
+// `waitSeconds` it gives up having changed nothing, keeping the download.
 //
 // Separated from ApplyUpdate because this is the part that cannot be tried
 // out any other way. ApplyUpdate replaces the running program, so there is no
 // watching it work; the script is a string, and a string can be read, and
-// pointed somewhere harmless and actually run.
-std::wstring UpdateScriptFor(unsigned long pid, const std::wstring& exeName,
+// pointed somewhere harmless and actually run. `openCmd` and `waitSeconds`
+// exist for exactly that: a harness relaunches nothing and waits seconds.
+std::wstring UpdateScriptFor(unsigned long pid, const std::wstring& app,
                              const std::wstring& zip, const std::wstring& tmp,
-                             const std::wstring& dir);
+                             const std::wstring& openCmd = L"/usr/bin/open",
+                             int waitSeconds = 120);
 
-// The UI thread's way in. Checks on a thread of its own and then, on the UI
-// thread, either offers the update or says there is none - except when silent,
-// which says nothing unless there is something to say.
-void ShowCheckForUpdates(WindowHandle parent, bool silent);
-
-// Starts and stops the timer that honours the update setting. Called when the
-// program starts and whenever the settings change.
-void StartUpdateChecks(WindowHandle owner);
-void StopUpdateChecks();
-
-// Runs the check the settings ask for on startup, if they ask for one.
-void CheckForUpdatesOnStartup(WindowHandle owner);
+// ShowCheckForUpdates, StartUpdateChecks, StopUpdateChecks and
+// CheckForUpdatesOnStartup are the UI's, and are declared in ui/app.h.
 
 // The two decisions, exposed so they can be checked without a network.
 //

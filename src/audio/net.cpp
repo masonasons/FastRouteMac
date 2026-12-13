@@ -1,73 +1,63 @@
 #include "net.h"
 #include "util.h"
 
-// winsock2.h has to come before anything that pulls in the old winsock.h.
-// WIN32_LEAN_AND_MEAN is set for the whole project, which keeps windows.h from
-// doing that, so this include is safe wherever it lands.
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
+// BSD sockets. The Windows build kept winsock2.h inside this file so that
+// nothing else had to see it; the same holds here for the POSIX headers, and
+// the rest of the program only ever sees net::Udp.
+#include <arpa/inet.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <thread>
 
 namespace net {
 
 // ---------------------------------------------------------------------------
-// Winsock
+// Startup
 //
-// Counted rather than started once at boot, because a FastRoute with no net
-// blocks has no business having a Winsock instance at all.
+// Winsock had to be started before a socket could be opened and was counted so
+// that a FastRoute with no net blocks never started it at all. BSD sockets are
+// simply there, so both calls are kept - every caller still pairs them - and
+// do nothing.
 // ---------------------------------------------------------------------------
 namespace {
 
-std::mutex g_wsLock;
-int g_wsCount = 0;
-
 std::wstring SockError(const wchar_t* what)
 {
-    const int e = WSAGetLastError();
-    wchar_t* msg = nullptr;
-    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                   FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)e,
-                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                   (LPWSTR)&msg, 0, nullptr);
-    std::wstring text = msg ? msg : L"";
-    if (msg) LocalFree(msg);
-    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' ||
-                             text.back() == L' '))
-        text.pop_back();
+    const int e = errno;
+    const std::wstring text = Wide(strerror(e));
     if (text.empty()) return FormatW(L"%s failed (error %d).", what, e);
     return FormatW(L"%s failed: %s (error %d)", what, text.c_str(), e);
 }
+
+// See SetLoopbackOnly in net.h.
+std::atomic<bool> g_loopbackOnly{ false };
+
+bool IsLoopback(uint32_t v4) { return (v4 & 0xFF000000u) == 0x7F000000u; }
 
 }  // namespace
 
 bool Startup(std::wstring* err)
 {
-    std::lock_guard<std::mutex> lock(g_wsLock);
-    if (g_wsCount > 0) { ++g_wsCount; return true; }
-
-    WSADATA data = {};
-    const int r = WSAStartup(MAKEWORD(2, 2), &data);
-    if (r != 0)
-    {
-        if (err) *err = FormatW(L"Windows networking could not be started "
-                                L"(WSAStartup returned %d).", r);
-        return false;
-    }
-    g_wsCount = 1;
+    (void)err;
     return true;
 }
 
-void Shutdown()
-{
-    std::lock_guard<std::mutex> lock(g_wsLock);
-    if (g_wsCount <= 0) return;
-    if (--g_wsCount == 0) WSACleanup();
-}
+void Shutdown() {}
+
+void SetLoopbackOnly(bool on) { g_loopbackOnly.store(on); }
 
 // ---------------------------------------------------------------------------
 // Addresses
@@ -110,7 +100,7 @@ bool ParseHost(const std::wstring& text, uint16_t defPort,
     {
         const std::wstring tail = host.substr(colon + 1);
         host.erase(colon);
-        const int n = _wtoi(tail.c_str());
+        const long n = wcstol(tail.c_str(), nullptr, 10);
         if (n <= 0 || n > 65535)
         {
             if (err) *err = FormatW(L"\"%s\" is not a port number between 1 and "
@@ -120,90 +110,76 @@ bool ParseHost(const std::wstring& text, uint16_t defPort,
         if (port) *port = (uint16_t)n;
     }
 
-    if (!Startup(err)) return false;
+    const std::string narrow = Utf8(host);
 
     // Numeric first, so that the common case needs no resolver at all.
-    IN_ADDR num = {};
-    if (InetPtonW(AF_INET, host.c_str(), &num) == 1)
+    in_addr num = {};
+    if (inet_pton(AF_INET, narrow.c_str(), &num) == 1)
     {
-        if (v4) *v4 = ntohl(num.S_un.S_addr);
-        Shutdown();
+        if (v4) *v4 = ntohl(num.s_addr);
         return true;
     }
 
-    ADDRINFOW hints = {};
+    addrinfo hints = {};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
-    PADDRINFOW list = nullptr;
-    const int r = GetAddrInfoW(host.c_str(), nullptr, &hints, &list);
+    addrinfo* list = nullptr;
+    const int r = getaddrinfo(narrow.c_str(), nullptr, &hints, &list);
     if (r != 0 || !list)
     {
-        if (list) FreeAddrInfoW(list);
-        Shutdown();
+        if (list) freeaddrinfo(list);
         if (err) *err = FormatW(L"\"%s\" could not be found on the network.",
                                 host.c_str());
         return false;
     }
     const sockaddr_in* sa = reinterpret_cast<const sockaddr_in*>(list->ai_addr);
-    if (v4) *v4 = ntohl(sa->sin_addr.S_un.S_addr);
-    FreeAddrInfoW(list);
-    Shutdown();
+    if (v4) *v4 = ntohl(sa->sin_addr.s_addr);
+    freeaddrinfo(list);
     return true;
 }
 
 std::vector<uint32_t> LocalAddresses()
 {
     std::vector<uint32_t> out;
-    std::wstring ignored;
-    if (!Startup(&ignored)) return out;
-
-    ULONG size = 16 * 1024;
-    std::vector<unsigned char> buf(size);
-    ULONG r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST |
-                                   GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
-                                   GAA_FLAG_SKIP_FRIENDLY_NAME,
-                                   nullptr,
-                                   reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-                                   &size);
-    if (r == ERROR_BUFFER_OVERFLOW)
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) != 0) return out;
+    for (ifaddrs* a = list; a; a = a->ifa_next)
     {
-        buf.resize(size);
-        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST |
-                                 GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
-                                 GAA_FLAG_SKIP_FRIENDLY_NAME,
-                                 nullptr,
-                                 reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-                                 &size);
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        // Up, and not the loopback - the same two tests the Windows build
+        // made on the adapter's status and type.
+        if ((a->ifa_flags & IFF_UP) == 0) continue;
+        if (a->ifa_flags & IFF_LOOPBACK) continue;
+        const sockaddr_in* sa = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+        const uint32_t v = ntohl(sa->sin_addr.s_addr);
+        if (v == 0) continue;
+        // getifaddrs lists an address once per alias, which GetAdaptersAddresses
+        // did not; joining a group twice on one interface only fails.
+        if (std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
     }
-    if (r == NO_ERROR)
-    {
-        for (IP_ADAPTER_ADDRESSES* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-             a; a = a->Next)
-        {
-            if (a->OperStatus != IfOperStatusUp) continue;
-            if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-            for (IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u; u = u->Next)
-            {
-                if (!u->Address.lpSockaddr) continue;
-                if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
-                const sockaddr_in* sa =
-                    reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-                const uint32_t v = ntohl(sa->sin_addr.S_un.S_addr);
-                if (v == 0) continue;
-                out.push_back(v);
-            }
-        }
-    }
-    Shutdown();
+    freeifaddrs(list);
     return out;
 }
 
 std::wstring HostName()
 {
-    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
-    if (GetComputerNameW(name, &n)) return name;
-    return L"this pc";
+    // Asked for on every beacon, twice a second per sender. GetComputerNameW
+    // was a cheap call; the Mac's computer name comes through Foundation and
+    // may not be, so it is remembered for a minute rather than asked for each
+    // time - long enough to cost nothing, short enough that renaming the Mac
+    // shows up without a restart.
+    static std::mutex lock;
+    static std::wstring cached;
+    static unsigned long long when = 0;
+    std::lock_guard<std::mutex> g(lock);
+    const unsigned long long now = GetTickCount64();
+    if (cached.empty() || now - when > 60000)
+    {
+        std::wstring n = ComputerName();
+        cached = n.empty() ? std::wstring(L"this mac") : n;
+        when = now;
+    }
+    return cached;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,17 +194,16 @@ Udp::~Udp()
 bool Udp::Open(std::wstring* err)
 {
     Close();
-    if (!Startup(err)) return false;
-    m_winsock = true;
-
-    const SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET)
+    const int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0)
     {
         if (err) *err = SockError(L"Opening a network socket");
-        Shutdown();
-        m_winsock = false;
         return false;
     }
+    // A UDP socket cannot raise SIGPIPE, but one less thing to reason about
+    // when somebody reads this next to the stream code, which does use TCP.
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
     m_s = (uintptr_t)s;
     return true;
 }
@@ -242,16 +217,22 @@ bool Udp::Bind(uint16_t port, bool shared, std::wstring* err)
         // Two sessions on this machine may both want to listen to the same
         // group, and so may another program. Without this the second one
         // fails to bind and the first one silently wins.
-        BOOL on = TRUE;
-        setsockopt((SOCKET)m_s, SOL_SOCKET, SO_REUSEADDR,
-                   reinterpret_cast<const char*>(&on), sizeof(on));
+        //
+        // Both options, because BSD splits what Winsock's SO_REUSEADDR did in
+        // one: SO_REUSEADDR lets the address be reused, and SO_REUSEPORT is
+        // what lets a second socket bind the same port while the first is
+        // still there. Every socket sharing the port has to set it.
+        int on = 1;
+        setsockopt((int)m_s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        setsockopt((int)m_s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
     }
 
     sockaddr_in a = {};
+    a.sin_len = sizeof(a);
     a.sin_family = AF_INET;
-    a.sin_addr.S_un.S_addr = INADDR_ANY;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons(port);
-    if (bind((SOCKET)m_s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0)
+    if (bind((int)m_s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0)
     {
         if (err) *err = SockError(FormatW(L"Listening on port %u", (unsigned)port).c_str());
         return false;
@@ -268,6 +249,12 @@ bool Udp::JoinGroup(uint32_t group, std::wstring* err)
                                 AddrText(group).c_str());
         return false;
     }
+    if (g_loopbackOnly.load())
+    {
+        if (err) *err = L"Network traffic is being kept on this machine, so no "
+                        L"group can be joined.";
+        return false;
+    }
 
     // Every interface, not whichever one the routing table prefers. A machine
     // with Wi-Fi and Ethernet both up is the normal case, not the odd one.
@@ -278,16 +265,17 @@ bool Udp::JoinGroup(uint32_t group, std::wstring* err)
     for (uint32_t iface : ifs)
     {
         ip_mreq r = {};
-        r.imr_multiaddr.S_un.S_addr = htonl(group);
-        r.imr_interface.S_un.S_addr = htonl(iface);
-        if (setsockopt((SOCKET)m_s, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                       reinterpret_cast<const char*>(&r), sizeof(r)) == 0)
+        r.imr_multiaddr.s_addr = htonl(group);
+        r.imr_interface.s_addr = htonl(iface);
+        if (setsockopt((int)m_s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &r, sizeof(r)) == 0)
         {
             ++joined;
             m_joined.push_back(iface);
         }
-        else
+        else if (errno != EADDRINUSE)
         {
+            // EADDRINUSE is the "whatever the stack chooses" entry landing on
+            // an interface already joined above, which is not a failure.
             last = SockError(FormatW(L"Joining %s", AddrText(group).c_str()).c_str());
         }
     }
@@ -305,22 +293,22 @@ bool Udp::JoinGroup(uint32_t group, std::wstring* err)
 bool Udp::SetMulticastTtl(int ttl)
 {
     if (!Valid()) return false;
-    const DWORD v = (DWORD)(ttl < 0 ? 0 : (ttl > 255 ? 255 : ttl));
+    // A byte, as BSD defines it. Darwin also takes an int here, but reads
+    // back a byte, and the two are kept the same shape.
+    const unsigned char v = (unsigned char)(ttl < 0 ? 0 : (ttl > 255 ? 255 : ttl));
     // IP_MULTICAST_TTL only. IP_TTL governs a packet sent to a named host and
     // is a different question with a different answer: one hop is exactly
     // right for keeping a group on the local subnet and exactly wrong for
     // reaching a machine anywhere else, which the first router would drop.
-    return setsockopt((SOCKET)m_s, IPPROTO_IP, IP_MULTICAST_TTL,
-                      reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
+    return setsockopt((int)m_s, IPPROTO_IP, IP_MULTICAST_TTL, &v, sizeof(v)) == 0;
 }
 
 int Udp::MulticastTtl() const
 {
     if (!Valid()) return -1;
-    DWORD v = 0;
-    int n = sizeof(v);
-    if (getsockopt((SOCKET)m_s, IPPROTO_IP, IP_MULTICAST_TTL,
-                   reinterpret_cast<char*>(&v), &n) != 0)
+    unsigned char v = 0;
+    socklen_t n = sizeof(v);
+    if (getsockopt((int)m_s, IPPROTO_IP, IP_MULTICAST_TTL, &v, &n) != 0)
         return -1;
     return (int)v;
 }
@@ -328,62 +316,62 @@ int Udp::MulticastTtl() const
 int Udp::UnicastTtl() const
 {
     if (!Valid()) return -1;
-    DWORD v = 0;
-    int n = sizeof(v);
-    if (getsockopt((SOCKET)m_s, IPPROTO_IP, IP_TTL,
-                   reinterpret_cast<char*>(&v), &n) != 0)
+    int v = 0;
+    socklen_t n = sizeof(v);
+    if (getsockopt((int)m_s, IPPROTO_IP, IP_TTL, &v, &n) != 0)
         return -1;
-    return (int)v;
+    return v;
 }
 
 bool Udp::SetMulticastLoopback(bool on)
 {
     if (!Valid()) return false;
-    const DWORD v = on ? 1 : 0;
-    return setsockopt((SOCKET)m_s, IPPROTO_IP, IP_MULTICAST_LOOP,
-                      reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
+    const unsigned char v = on ? 1 : 0;
+    return setsockopt((int)m_s, IPPROTO_IP, IP_MULTICAST_LOOP, &v, sizeof(v)) == 0;
 }
 
 bool Udp::SetBroadcast(bool on)
 {
     if (!Valid()) return false;
-    const BOOL v = on ? TRUE : FALSE;
-    return setsockopt((SOCKET)m_s, SOL_SOCKET, SO_BROADCAST,
-                      reinterpret_cast<const char*>(&v), sizeof(v)) == 0;
+    const int v = on ? 1 : 0;
+    return setsockopt((int)m_s, SOL_SOCKET, SO_BROADCAST, &v, sizeof(v)) == 0;
 }
 
 bool Udp::SetSendBufferBytes(int bytes)
 {
     if (!Valid()) return false;
-    return setsockopt((SOCKET)m_s, SOL_SOCKET, SO_SNDBUF,
-                      reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0;
+    return setsockopt((int)m_s, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0;
 }
 
 bool Udp::SetRecvBufferBytes(int bytes)
 {
     if (!Valid()) return false;
-    return setsockopt((SOCKET)m_s, SOL_SOCKET, SO_RCVBUF,
-                      reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0;
+    return setsockopt((int)m_s, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) == 0;
 }
 
 uint16_t Udp::LocalPort() const
 {
     if (!Valid()) return 0;
     sockaddr_in a = {};
-    int n = sizeof(a);
-    if (getsockname((SOCKET)m_s, reinterpret_cast<sockaddr*>(&a), &n) != 0) return 0;
+    socklen_t n = sizeof(a);
+    if (getsockname((int)m_s, reinterpret_cast<sockaddr*>(&a), &n) != 0) return 0;
     return ntohs(a.sin_port);
 }
 
 int Udp::Send(const void* data, int len, uint32_t v4, uint16_t port)
 {
     if (!Valid()) return -1;
+    // Refused rather than sent, and said to have failed, so that whatever
+    // asked sees exactly what it would see from a network that is not there.
+    if (g_loopbackOnly.load() && !IsLoopback(v4)) return -1;
     sockaddr_in a = {};
+    a.sin_len = sizeof(a);
     a.sin_family = AF_INET;
-    a.sin_addr.S_un.S_addr = htonl(v4);
+    a.sin_addr.s_addr = htonl(v4);
     a.sin_port = htons(port);
-    return sendto((SOCKET)m_s, reinterpret_cast<const char*>(data), len, 0,
-                  reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+    const ssize_t r = sendto((int)m_s, data, (size_t)len, 0,
+                             reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+    return (int)r;
 }
 
 int Udp::Recv(void* data, int len, int timeoutMs, uint32_t* fromV4, uint16_t* fromPort)
@@ -392,47 +380,46 @@ int Udp::Recv(void* data, int len, int timeoutMs, uint32_t* fromV4, uint16_t* fr
 
     if (timeoutMs >= 0)
     {
-        fd_set r;
-        FD_ZERO(&r);
-        FD_SET((SOCKET)m_s, &r);
-        timeval t;
-        t.tv_sec = timeoutMs / 1000;
-        t.tv_usec = (timeoutMs % 1000) * 1000;
-        const int ready = select(0, &r, nullptr, nullptr, &t);
+        // poll rather than select: select cannot see a descriptor numbered
+        // past FD_SETSIZE, and a process with a few hundred files open - a
+        // session with plugins - gets there.
+        pollfd p = {};
+        p.fd = (int)m_s;
+        p.events = POLLIN;
+        const int ready = poll(&p, 1, timeoutMs);
         if (ready == 0) return 0;
-        if (ready < 0) return -1;
+        if (ready < 0) return (errno == EINTR) ? 0 : -1;
     }
 
     sockaddr_in a = {};
-    int n = sizeof(a);
-    const int got = recvfrom((SOCKET)m_s, reinterpret_cast<char*>(data), len, 0,
-                             reinterpret_cast<sockaddr*>(&a), &n);
+    socklen_t n = sizeof(a);
+    const ssize_t got = recvfrom((int)m_s, data, (size_t)len, 0,
+                                 reinterpret_cast<sockaddr*>(&a), &n);
     if (got < 0)
     {
-        // A datagram bigger than the buffer, or an ICMP port-unreachable from
-        // an earlier send, both land here. Neither is fatal to the socket.
-        const int e = WSAGetLastError();
-        if (e == WSAEMSGSIZE || e == WSAECONNRESET) return 0;
+        // An ICMP port-unreachable from an earlier send, a signal, or nothing
+        // there after all. None of them is fatal to the socket. (A datagram
+        // bigger than the buffer is truncated by BSD rather than refused, so
+        // Winsock's WSAEMSGSIZE has no counterpart here.)
+        const int e = errno;
+        if (e == ECONNREFUSED || e == EINTR || e == EAGAIN || e == EWOULDBLOCK)
+            return 0;
         return -1;
     }
-    if (fromV4) *fromV4 = ntohl(a.sin_addr.S_un.S_addr);
+    if (fromV4) *fromV4 = ntohl(a.sin_addr.s_addr);
     if (fromPort) *fromPort = ntohs(a.sin_port);
-    return got;
+    return (int)got;
 }
 
 void Udp::Close()
 {
     if (m_s != kInvalid)
     {
-        closesocket((SOCKET)m_s);
+        close((int)m_s);
         m_s = kInvalid;
     }
     m_joined.clear();
-    if (m_winsock)
-    {
-        Shutdown();
-        m_winsock = false;
-    }
+    m_winsock = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -497,10 +484,15 @@ void PutText(unsigned char*& p, int n, const std::wstring& s, bool utf8)
     memset(p, 0, (size_t)n);
     if (utf8)
     {
-        const int got = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), -1,
-                                            reinterpret_cast<char*>(p), n,
-                                            nullptr, nullptr);
-        if (got <= 0) memset(p, 0, (size_t)n);
+        // Cut at a character boundary when it is too long. The Windows build
+        // sent nothing at all in that case - WideCharToMultiByte fails rather
+        // than truncating - and half a name is more use than none; the cut
+        // is never mid-character, which the far end could not read.
+        const std::string u = Utf8(s);
+        size_t len = u.size() < (size_t)(n - 1) ? u.size() : (size_t)(n - 1);
+        while (len > 0 && len < u.size() && ((unsigned char)u[len] & 0xC0) == 0x80)
+            --len;
+        memcpy(p, u.data(), len);
         start[n - 1] = 0;
     }
     else
@@ -525,12 +517,7 @@ std::wstring GetText(const unsigned char*& p, int n, bool utf8)
     {
         if (utf8)
         {
-            const int need = MultiByteToWideChar(CP_UTF8, 0, s, len, nullptr, 0);
-            if (need > 0)
-            {
-                out.resize((size_t)need);
-                MultiByteToWideChar(CP_UTF8, 0, s, len, &out[0], need);
-            }
+            out = Wide(std::string(s, (size_t)len));
         }
         else
         {

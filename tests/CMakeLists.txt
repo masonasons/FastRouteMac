@@ -13,3 +13,7 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+# ring_fallback.cpp stands in for the coreaudio area's Ring until that lands;
+# see the note at its top.
+fr_test(test_net test_net.cpp ring_fallback.cpp)
+fr_test(test_updater test_updater.cpp)
