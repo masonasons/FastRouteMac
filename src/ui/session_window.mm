@@ -358,6 +358,7 @@ static void PopUpAtSelection(NSMenu* m, NSTableView* v)
     // What the tree's rows stand for. Rebuilt with the tree, and read by the
     // add command, so the two cannot disagree about what row 7 is.
     std::vector<LibraryItem> _libItems;
+    std::wstring _pluginSignature;      // which plugins the library was built with
     NSMutableArray<FRLibNode*>* _libRoots;
     // Building the tree expands groups itself, and that sends the same
     // notification a person toggling one does. Reading the tree back halfway
@@ -526,6 +527,9 @@ static bool LibraryGroupShut(const wchar_t* cat)
     // external effects, and the tree has to pick that up.
     _libItems = BuildLibrary();
     _libRoots = [NSMutableArray array];
+    _pluginSignature.clear();
+    for (const PluginEntry& e : g_store.settings.plugins)
+        _pluginSignature += e.Label() + e.path + L"\n";
 
     for (const wchar_t* cat : LibraryCategories())
     {
@@ -830,6 +834,20 @@ static bool LibraryGroupShut(const wchar_t* cat)
 
 // ---- closing --------------------------------------------------------------
 
+// A plugin scan in Settings changes the External Effects group, and Settings
+// is a modal dialog over this window, so coming back to the front is when to
+// look. Rebuilt only when the plugin list really changed, so VoiceOver is not
+// thrown off the library every time the window is switched to.
+- (void)windowDidBecomeKey:(NSNotification*)n
+{
+    std::wstring sig;
+    for (const PluginEntry& e : g_store.settings.plugins) sig += e.Label() + e.path + L"\n";
+    if (sig == _pluginSignature) return;
+    _pluginSignature = sig;
+    if (_libItems.empty()) return;          // not built yet; init will do it
+    [self buildLibrary];
+}
+
 - (void)windowWillClose:(NSNotification*)n
 {
     [_timer invalidate];
@@ -996,7 +1014,8 @@ static bool LibraryGroupShut(const wchar_t* cat)
     std::wstring name = NameOf(*b);
     const std::wstring type = PlainTypeName(*b);
     if (!PromptForName(self.window, @"Rename Block",
-                       @"Block name (leave empty for the block type):", name))
+                       @"Block name (leave empty for the block type):", name,
+                       true))
         return;
 
     b = [self selectedBlockIn:nullptr index:nullptr];

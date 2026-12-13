@@ -160,7 +160,7 @@ static void RunCloseOnly(FRDialog* d, NSWindow* parent)
 // ---------------------------------------------------------------------------
 
 bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
-                   std::wstring& name)
+                   std::wstring& name, bool allowEmpty)
 {
     // A label written for Windows may carry its mnemonic; a Mac label has none.
     NSString* l = [label stringByReplacingOccurrencesOfString:@"&" withString:@""];
@@ -172,7 +172,7 @@ bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
     __weak FRDialog* wd = d;
     d.onCommit = ^BOOL(BOOL) {
         std::wstring v = Trim(WS(field.stringValue));
-        if (v.empty())
+        if (v.empty() && !allowEmpty)
         {
             Error(wd.window, L"Please type a name.");
             Focus(wd, field);

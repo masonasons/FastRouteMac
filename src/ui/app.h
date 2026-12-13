@@ -113,8 +113,10 @@ void ForgetBlockUndo(int sessionId);
 void SelectSessionInMainList(int sessionId);
 
 // ---- dialogs --------------------------------------------------------------
+// `allowEmpty` is for a block's own name, where clearing it means "call it by
+// its type again"; everywhere else an empty name is refused.
 bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
-                   std::wstring& name);
+                   std::wstring& name, bool allowEmpty = false);
 
 // What Apply does on a block's parameters dialog: the edited copy of the block
 // is written into its session and pushed into the running graph, and the
