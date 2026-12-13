@@ -166,6 +166,7 @@ static std::wstring SessionStateLine(int sessionId)
 
     if (off) line += FormatW(L"  %zu of %zu blocks disabled.", off, s->blocks.size());
     if (s->autoRun) line += L"  Runs at startup.";
+    else if (s->resumeRunning) line += L"  Resumes at startup if it was running.";
     return line;
 }
 
@@ -1338,6 +1339,19 @@ static bool LibraryGroupShut(const wchar_t* cat)
     Session* s = g_store.ById(_sessionId);
     if (!s) return;
     s->autoRun = !s->autoRun;
+    if (s->autoRun) s->resumeRunning = false;    // "always" says it all
+    SaveStore(self.window);
+    RefreshSessionWindow(_sessionId);
+    RefreshMainList();
+}
+
+// Started at launch only if it was running when FastRoute last quit.
+- (IBAction)toggleResumeAtStartup:(id)sender
+{
+    Session* s = g_store.ById(_sessionId);
+    if (!s) return;
+    s->resumeRunning = !s->resumeRunning;
+    if (s->resumeRunning) s->autoRun = false;
     SaveStore(self.window);
     RefreshSessionWindow(_sessionId);
     RefreshMainList();
@@ -1400,6 +1414,11 @@ static bool LibraryGroupShut(const wchar_t* cat)
         item.state = s->autoRun ? NSControlStateValueOn : NSControlStateValueOff;
         return YES;
     }
+    if (a == @selector(toggleResumeAtStartup:))
+    {
+        item.state = s->resumeRunning ? NSControlStateValueOn : NSControlStateValueOff;
+        return YES;
+    }
     if (a == @selector(toggleBlockEnabled:))
     {
         item.state = (b && b->enabled) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1456,6 +1475,8 @@ static NSString* KeyChar(unichar c) { return [NSString stringWithCharacters:&c l
     [m addItem:[NSMenuItem separatorItem]];
     [self item:m title:@"Run Session" action:@selector(runStopSession:) key:@"r" mods:cmd];
     [self item:m title:@"Run at Startup" action:@selector(toggleRunAtStartup:) key:nil mods:0];
+    [self item:m title:@"Resume at Startup If It Was Running"
+        action:@selector(toggleResumeAtStartup:) key:nil mods:0];
     [self item:m title:@"Session Hotkey..." action:@selector(editSessionHotkey:) key:nil mods:0];
     [m addItem:[NSMenuItem separatorItem]];
     [self item:m title:@"Open Recording Folder" action:@selector(openRecordFolder:)

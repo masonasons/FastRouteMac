@@ -195,6 +195,30 @@ registered with the system and work from any application; window keys only
 while a FastRoute window is in front. Media keys cannot be global hotkeys on
 macOS, and saying so is what the error log does if you try.
 
+## Starting sessions when FastRoute opens
+
+Two per-session choices, on the Session menu and the context menus:
+
+* **Run at Startup** starts the session every time FastRoute opens.
+* **Resume at Startup If It Was Running** starts it only if it was running when
+  FastRoute last quit - or crashed, or the Mac lost power, since whether it is
+  running is saved the moment it starts or is stopped. For a session that is on
+  some days and off others: quitting with it running brings it back, stopping
+  it first does not.
+
+A session that cannot start at launch says why in the error log rather than in
+a box. An exported session never carries "it was running" with it.
+
+## Latency
+
+Every device FastRoute opens is asked for a cycle of about 5 ms (256 frames at
+48 kHz) rather than Core Audio's usual 512 frames; the Audio Interface blocks
+keep whatever buffer size you set on them. Between an input and an output on
+different clocks sits an 8 ms cushion, which grows by itself - once, up to
+30 ms - only if a device turns out to need more, and the slow drift between two
+crystals is corrected continuously so the cushion stays where it was put. The
+session window's status line shows the live figure.
+
 ## Quitting
 
 Command-Q, closing the main window, or Quit on the menu bar item. Escape does

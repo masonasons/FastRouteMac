@@ -436,7 +436,7 @@ static void SelectRow(NSTableView* t, NSInteger i)
         if ([col isEqualToString:@"name"])    return NS(s.name);
         if ([col isEqualToString:@"blocks"])  return [NSString stringWithFormat:@"%zu", s.blocks.size()];
         if ([col isEqualToString:@"status"])  return SessionRunning(s.id) ? @"Running" : @"Stopped";
-        if ([col isEqualToString:@"startup"]) return s.autoRun ? @"At startup" : @"";
+        if ([col isEqualToString:@"startup"]) return NS(StartupText(s));
         if ([col isEqualToString:@"hotkey"])  return s.hotkey.Set() ? NS(HotkeyScopeText(s.hotkey)) : @"";
         return @"";
     }
@@ -490,6 +490,7 @@ static void SelectRow(NSTableView* t, NSInteger i)
         [m appendFormat:@", %zu block%@", s.blocks.size(), s.blocks.size() == 1 ? @"" : @"s"];
         [m appendString:SessionRunning(s.id) ? @", running" : @", stopped"];
         if (s.autoRun) [m appendString:@", runs at startup"];
+        else if (s.resumeRunning) [m appendString:@", resumes at startup if it was running"];
         if (s.hotkey.Set()) [m appendFormat:@", hotkey %@", NS(HotkeyScopeText(s.hotkey))];
         return m;
     }
@@ -643,6 +644,18 @@ static void SelectRow(NSTableView* t, NSInteger i)
     Session* s = [self selectedSession];
     if (!s) return;
     s->autoRun = !s->autoRun;
+    if (s->autoRun) s->resumeRunning = false;    // "always" says it all
+    SaveStore(_window);
+    [self refreshSessions];
+}
+
+// Started at launch only if it was running when FastRoute last quit.
+- (void)toggleResumeAtStartup:(id)sender
+{
+    Session* s = [self selectedSession];
+    if (!s) return;
+    s->resumeRunning = !s->resumeRunning;
+    if (s->resumeRunning) s->autoRun = false;
     SaveStore(_window);
     [self refreshSessions];
 }
@@ -863,6 +876,8 @@ static NSMenuItem* Item(NSMenu* m, NSString* title, SEL action, NSString* key,
     Item(m, @"Open", @selector(openSession:), nil, 0, self);
     Item(m, @"Run Session", @selector(runStopSession:), @"r", cmd, self);
     Item(m, @"Run at Startup", @selector(toggleRunAtStartup:), nil, 0, self);
+    Item(m, @"Resume at Startup If It Was Running", @selector(toggleResumeAtStartup:),
+         nil, 0, self);
     Item(m, @"Hotkey...", @selector(editSessionHotkey:), nil, 0, self);
     [m addItem:[NSMenuItem separatorItem]];
     Item(m, @"Open Recording Folder", @selector(openRecordFolder:), @"o", shiftCmd, self);
@@ -905,6 +920,11 @@ static NSMenuItem* Item(NSMenu* m, NSString* title, SEL action, NSString* key,
     if (a == @selector(toggleRunAtStartup:))
     {
         item.state = (has && s->autoRun) ? NSControlStateValueOn : NSControlStateValueOff;
+        return has;
+    }
+    if (a == @selector(toggleResumeAtStartup:))
+    {
+        item.state = (has && s->resumeRunning) ? NSControlStateValueOn : NSControlStateValueOff;
         return has;
     }
     if (a == @selector(openSession:) || a == @selector(editSessionHotkey:) ||

@@ -106,6 +106,7 @@ static void BuildMenuBar()
     Add(session, @"Open", @selector(openSession:));
     Add(session, @"Run Session", @selector(runStopSession:), @"r");
     Add(session, @"Run at Startup", @selector(toggleRunAtStartup:));
+    Add(session, @"Resume at Startup If It Was Running", @selector(toggleResumeAtStartup:));
     Add(session, @"Session Hotkey...", @selector(editSessionHotkey:));
     [session addItem:[NSMenuItem separatorItem]];
     Add(session, @"Rename...", @selector(renameItem:), KeyChar(NSF2FunctionKey), 0);

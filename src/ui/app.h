@@ -225,6 +225,8 @@ extern bool g_quitAgreed;
 //   Session    Open                           openSession:
 //              Run Session / Stop     Cmd-R   runStopSession:
 //              Run at Startup (check)         toggleRunAtStartup:
+//              Resume at Startup If It Was Running (check)
+//                                             toggleResumeAtStartup:
 //              Session Hotkey...              editSessionHotkey:
 //              Rename...              F2      renameItem:
 //              Delete Session                 deleteSession:
@@ -266,6 +268,7 @@ extern bool g_quitAgreed;
 - (IBAction)openSession:(id)sender;
 - (IBAction)runStopSession:(id)sender;
 - (IBAction)toggleRunAtStartup:(id)sender;
+- (IBAction)toggleResumeAtStartup:(id)sender;
 - (IBAction)editSessionHotkey:(id)sender;
 - (IBAction)renameItem:(id)sender;
 - (IBAction)deleteSession:(id)sender;

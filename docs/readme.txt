@@ -42,7 +42,7 @@ Both the session window and the sessions list have a read-only field at the bott
 
 FastRoute keeps its settings in your Library folder, under Application Support/FastRoute. If you'd rather carry them about with the program, put a sessions.json file in the same folder as FastRoute.app, and FastRoute will keep everything there instead - so the whole folder can go on a memory stick.
 
-Outside the session window, in the sessions list, Shift-F10 or VO-Shift-M on a session lets you change things like whether it runs when FastRoute starts. Command-R in the sessions list runs the selected session.
+Outside the session window, in the sessions list, Shift-F10 or VO-Shift-M on a session lets you change things like whether it runs when FastRoute starts. "Run at Startup" starts it every time; "Resume at Startup If It Was Running" starts it only if it was running when you last quit FastRoute, so quitting with a session going brings it back next time, and stopping it first doesn't. Command-R in the sessions list runs the selected session.
 
 Press Command-comma to open Settings. As in any Mac app, settings take effect as soon as you change them; there's nothing to confirm.
 

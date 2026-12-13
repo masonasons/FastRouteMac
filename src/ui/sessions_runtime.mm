@@ -25,6 +25,20 @@ bool AnySessionRunning()
     return false;
 }
 
+// Remembers whether a session is running, in the document, for "Resume at
+// Startup". Saved at once rather than at quit, so that a crash or a power cut
+// leaves it saying what was running. Only somebody stopping a session clears
+// it: StopAllSessions, which is what quitting does, does not come here.
+static void NoteRunning(int sessionId, bool running)
+{
+    Session* s = g_store.ById(sessionId);
+    if (!s || s->wasRunning == running) return;
+    s->wasRunning = running;
+    std::wstring err;
+    if (!g_store.Save(&err))
+        LogError(err.empty() ? L"The settings could not be saved." : err);
+}
+
 static bool StartSessionInto(int sessionId, std::wstring* err)
 {
     Session* s = g_store.ById(sessionId);
@@ -40,6 +54,7 @@ static bool StartSessionInto(int sessionId, std::wstring* err)
     if (!e->Start(*s, err)) return false;
 
     g_engines[sessionId] = std::move(e);
+    NoteRunning(sessionId, true);
     NotifySessionStateChanged(sessionId);
     return true;
 }
@@ -64,6 +79,7 @@ void StopSession(int sessionId)
     if (it == g_engines.end()) return;
     it->second->Stop();
     g_engines.erase(it);
+    NoteRunning(sessionId, false);
     NotifySessionStateChanged(sessionId);
 }
 
@@ -127,7 +143,8 @@ void RunStartupSessions()
 {
     for (const Session& s : g_store.sessions)
     {
-        if (!s.autoRun) continue;
+        // Always, or only because it was running when FastRoute last quit.
+        if (!StartsAtLaunch(s)) continue;
 
         std::unique_ptr<Engine> e(new Engine());
         std::wstring err;
@@ -136,12 +153,15 @@ void RunStartupSessions()
             // No box: FastRoute can easily come up before the application a
             // session captures, and a dialog to dismiss at every login is the
             // wrong way to say so. It goes to the log, under Help.
-            LogError(FormatW(L"%s is set to run at startup but did not: %s",
+            LogError(FormatW(s.autoRun ? L"%s is set to run at startup but did not: %s"
+                                       : L"%s was running when FastRoute quit, but did "
+                                         L"not start again: %s",
                              s.name.c_str(),
                              err.empty() ? L"it could not be started." : err.c_str()));
             continue;
         }
         g_engines[s.id] = std::move(e);
+        NoteRunning(s.id, true);
     }
     RefreshMainList();
     // These started without going through NotifySessionStateChanged, and a

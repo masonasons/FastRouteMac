@@ -1079,6 +1079,8 @@ static bool ReadSession(const Json& js, Session& s)
     s.id = js.AsInt(L"id", 0);
     s.name = js.AsString(L"name");
     s.autoRun = js.AsBool(L"autoRun", false);
+    s.resumeRunning = js.AsBool(L"resumeRunning", false);
+    s.wasRunning = js.AsBool(L"wasRunning", false);
     s.hotkey = ReadHotkey(js);
 
     const Json* blocks = js.Find(L"blocks");
@@ -1273,6 +1275,10 @@ static Json WriteSession(const Session& s)
     js.Set(L"id", Json::Num(s.id));
     js.Set(L"name", Json::Str(s.name));
     js.Set(L"autoRun", Json::Bool(s.autoRun));
+    // Written only when set, so a document that never used them reads the
+    // same as before, in this build and in the Windows one.
+    if (s.resumeRunning) js.Set(L"resumeRunning", Json::Bool(true));
+    if (s.wasRunning) js.Set(L"wasRunning", Json::Bool(true));
     WriteHotkey(js, s.hotkey);
 
     Json blocks = Json::Arr();
@@ -1519,6 +1525,9 @@ std::wstring SessionToText(const Session& s)
     // their sessions independently, so carrying one over would only collide.
     Session copy = s;
     copy.id = 0;
+    // Nor whether it happened to be running: that is about this machine's
+    // last run, and an imported session must not start itself at the next.
+    copy.wasRunning = false;
     doc.Set(L"session", WriteSession(copy));
     return doc.Serialise();
 }
@@ -1556,6 +1565,7 @@ bool SessionFromText(const std::wstring& text, Session& out, std::wstring* err)
         return false;
     }
     out.id = 0;                       // the store gives it one
+    out.wasRunning = false;           // see SessionToText
     if (out.name.empty()) out.name = L"Imported session";
     // A session whose every block was of a type this build does not know
     // would import as an empty one, which is worth saying rather than
@@ -1913,4 +1923,16 @@ bool SessionStore::Save(std::wstring* err) const
         return false;
     }
     return true;
+}
+
+std::wstring StartupText(const Session& s)
+{
+    if (s.autoRun) return L"At startup";
+    if (s.resumeRunning) return L"If it was running";
+    return L"";
+}
+
+bool StartsAtLaunch(const Session& s)
+{
+    return s.autoRun || (s.resumeRunning && s.wasRunning);
 }

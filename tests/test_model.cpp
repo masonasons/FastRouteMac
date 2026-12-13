@@ -45,6 +45,37 @@ void RunTests()
     CHECK_EQ_W(back.name, s.name);
     CHECK(back.blocks.size() == 1 && back.blocks[0].compRatio == 8);
 
+    // Resume at startup: the flags round trip, an old document reads as off,
+    // and an exported session never carries "it was running" to another
+    // machine's next launch.
+    {
+        Session r;
+        r.name = L"Resume";
+        Block g;
+        g.typeId = BT_EFFECT_GAIN;
+        r.blocks.push_back(g);      // an import of no blocks at all is refused
+        r.resumeRunning = true;
+        r.wasRunning = true;
+        CHECK(StartsAtLaunch(r));
+        CHECK_EQ_W(StartupText(r), L"If it was running");
+        Session in;
+        std::wstring e2;
+        CHECK(SessionFromText(SessionToText(r), in, &e2));
+        CHECK(in.resumeRunning);
+        CHECK(!in.wasRunning);
+        CHECK(!StartsAtLaunch(in));
+
+        Session plain;
+        CHECK(SessionToText(plain).find(L"resumeRunning") == std::wstring::npos);
+        CHECK(SessionToText(plain).find(L"wasRunning") == std::wstring::npos);
+        CHECK(!StartsAtLaunch(plain));
+        plain.autoRun = true;
+        CHECK(StartsAtLaunch(plain));
+        CHECK_EQ_W(StartupText(plain), L"At startup");
+        r.wasRunning = false;
+        CHECK(!StartsAtLaunch(r));
+    }
+
     // Recording folders: blank is ~/Music/FastRoute, relative is beside the document.
     CHECK_EQ_W(ResolveRecordFolder(L""), MusicDir() + L"/FastRoute");
     CHECK_EQ_W(ResolveRecordFolder(L"~/x/../y/"), HomeDir() + L"/y");
