@@ -533,9 +533,6 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
         control.accessibilityTitleUIElement = titleView;
         if ([control isKindOfClass:[NSControl class]] && ((NSControl*)control).cell)
             ((NSControl*)control).cell.accessibilityTitleUIElement = titleView;
-        // The label itself then need not be a stop of its own: VoiceOver reads
-        // it as the control's name.
-        titleView.accessibilityElement = NO;
     }
 }
 
