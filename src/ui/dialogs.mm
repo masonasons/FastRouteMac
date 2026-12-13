@@ -11,6 +11,20 @@
 // Shift and Command; the menu bar rather than the notification area; the
 // Finder rather than Explorer; Quit rather than Exit.
 //
+// What did change is how they are put on screen, because the Windows build's
+// OK, Cancel and Apply are not how a Mac asks anything (see "three ways to put
+// it on screen" in controls.h):
+//
+//  * Settings, About, the notices and the error log are ordinary windows, one
+//    of each, with no buttons that only close them. Settings puts every change
+//    into effect and saves it as it is made.
+//  * A question that makes or changes one thing - a name, a hotkey, the action
+//    keys, a scheduled event - is a sheet on the window it was asked from, with
+//    its button named for what it does: Create, Rename, Set, Save, Add. A field
+//    that does not read keeps the sheet open, and a line in the sheet says why.
+//  * The quit question is an NSAlert, with NSAlert's own "Don't ask again".
+//  * Export and import use the save and open panels as sheets.
+//
 // The sentences and sums the dialogs are built on - what a note says, which
 // day a start lands on - are in dialogs_logic.h, where they can be checked
 // without a window.
@@ -32,8 +46,10 @@
 // Wiring
 //
 // The toolkit lays the controls out; what happens when one of them changes is
-// said here, with a block. The targets are kept in an array that lives as
-// long as the dialog's function does, which is as long as the modal loop.
+// said here, with a block. A control's target is not kept by the control, so
+// the targets are kept in an array: for a sheet, one that lives as long as the
+// dialog's function does, which is as long as the sheet; for a live window, one
+// its onClose holds on to.
 // ---------------------------------------------------------------------------
 
 @interface FRDlgAction : NSObject
@@ -130,33 +146,87 @@ static void Error(NSWindow* owner, const std::wstring& msg)
     ErrorBox((__bridge WindowHandle)owner, msg);
 }
 
-// A dialog with nothing to cancel: one button, Close, which Return presses.
-// Escape closes it too, as it does every dialog here; the toolkit gives
-// Escape to Cancel, and there is no Cancel, so it is caught on its way in.
-static void RunCloseOnly(FRDialog* d, NSWindow* parent)
+// A field in a sheet that does not read: the line under it says why, and the
+// focus goes where the fault is. Said aloud as well, after the focus has
+// moved, because VoiceOver is reading the field and not the line - and an
+// alert over a sheet would be a second question on top of the first.
+static void Refuse(FRDialog* d, NSTextField* note, const std::wstring& why, NSView* focus)
 {
-    d.okTitle = @"Close";
-    d.cancelTitle = nil;
+    note.stringValue = NS(why);
+    Focus(d, focus);
+    Announce(note.stringValue);
+}
+
+// Escape closes a live window, as the toolkit promises - but the toolkit hears
+// Escape only when it reaches the window, and a read-only text view with the
+// focus (the About text, the error log) takes Escape for completion and keeps
+// it. So it is caught on its way in. The monitor is handed back to be removed
+// when the window closes.
+static id CloseOnEscape(FRDialog* d)
+{
     __weak FRDialog* wd = d;
-    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+    return [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent*(NSEvent* e) {
             FRDialog* sd = wd;
             const NSEventModifierFlags mods = e.modifierFlags &
                 (NSEventModifierFlagCommand | NSEventModifierFlagOption |
                  NSEventModifierFlagControl | NSEventModifierFlagShift);
-            if (sd && e.window == sd.window && e.keyCode == 53 && mods == 0)
+            if (sd && e.window == sd.window && !sd.window.attachedSheet &&
+                e.keyCode == 53 && mods == 0)
             {
-                [sd endWith:NO];
+                [sd closeLive];
                 return nil;
             }
             return e;
         }];
-    [d runModal:parent];
-    [NSEvent removeMonitor:monitor];
+}
+
+// The window a sheet should hang on, or nil for a window of its own. The one
+// in front if it is one of FastRoute's main or session windows - the question
+// then appears where the user is - and `owner` otherwise. Nil when there is
+// nothing on screen to hang it on (hidden to the menu bar), or the window is
+// already busy with a sheet or a modal dialog is up, where a second sheet
+// could not be seen.
+static NSWindow* SheetHost(NSWindow* owner)
+{
+    if (!owner) return nil;
+    NSWindow* w = owner;
+    NSWindow* key = NSApp.keyWindow;
+    if (key && (key == MainWindow() || SessionWindowIdFor(key) != 0)) w = key;
+    if (!w.visible || w.miniaturized || w.sheet || w.attachedSheet || NSApp.modalWindow)
+        return nil;
+    return w;
+}
+
+// Says something about what just happened: as a sheet on `owner` when there
+// is one to hang it on, and as an alert of its own otherwise. Does not wait;
+// `then` (which may be nil) runs once it has been read and dismissed. An error
+// goes to the error log as well, as ErrorBox's do.
+static void Tell(NSWindow* owner, NSString* title, NSString* text, bool error,
+                 void (^then)(void))
+{
+    if (error) LogError(WS(text));
+    NSAlert* a = [[NSAlert alloc] init];
+    a.messageText = title;
+    a.informativeText = text ? text : @"";
+    a.alertStyle = error ? NSAlertStyleCritical : NSAlertStyleInformational;
+    NSWindow* host = SheetHost(owner);
+    if (host)
+    {
+        [a beginSheetModalForWindow:host completionHandler:^(NSModalResponse) {
+            if (then) then();
+        }];
+        return;
+    }
+    [a runModal];
+    if (then) then();
 }
 
 // ---------------------------------------------------------------------------
 // A name
+//
+// A sheet, with its button named from the caption (dlg::NameActionTitle):
+// Create, Rename or Add.
 // ---------------------------------------------------------------------------
 
 bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
@@ -165,7 +235,11 @@ bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
     // A label written for Windows may carry its mnemonic; a Mac label has none.
     NSString* l = [label stringByReplacingOccurrencesOfString:@"&" withString:@""];
     FRDialog* d = [[FRDialog alloc] initWithTitle:caption ? caption : @"Name"];
+    // A sheet has no title bar, so the caption is said inside it as well.
+    if (caption.length) [d addHeading:caption];
     NSTextField* field = [d addTextField:l.length ? l : @"Name:" value:NS(name)];
+    NSTextField* note = [d addNote:@""];
+    d.okTitle = NS(dlg::NameActionTitle(caption ? WS(caption) : std::wstring()));
     d.initialFocus = field;
 
     __block std::wstring value;
@@ -174,14 +248,13 @@ bool PromptForName(NSWindow* parent, NSString* caption, NSString* label,
         std::wstring v = Trim(WS(field.stringValue));
         if (v.empty() && !allowEmpty)
         {
-            Error(wd.window, L"Please type a name.");
-            Focus(wd, field);
+            Refuse(wd, note, L"Type a name first.", field);
             return NO;
         }
         value = v;
         return YES;
     };
-    if (![d runModal:parent]) return false;
+    if (![d runSheet:parent]) return false;
     name = value;
     return true;
 }
@@ -246,8 +319,8 @@ static void AddHotkeyControls(FRDialog* d, HotkeyControls& c, NSString* useTitle
     c.note = [d addNote:@""];
 }
 
-// Reads the dialog back, so the same code decides what the note says and what
-// OK stores.
+// Reads the fields back, so the same code decides what the note says and what
+// is stored.
 static dlg::HotkeyFields ReadHotkeyFields(const HotkeyControls& c)
 {
     dlg::HotkeyFields f;
@@ -269,7 +342,7 @@ static dlg::HotkeyFields ReadHotkeyFields(const HotkeyControls& c)
     return f;
 }
 
-static void FillHotkeyFields(HotkeyControls& c, const Hotkey& h)
+static void FillHotkeyFields(const HotkeyControls& c, const Hotkey& h)
 {
     SetOn(c.enabled, h.enabled);
     SetOn(c.ctrl,  h.mods & HK_CTRL);
@@ -277,7 +350,7 @@ static void FillHotkeyFields(HotkeyControls& c, const Hotkey& h)
     SetOn(c.shift, h.mods & HK_SHIFT);
     SetOn(c.cmd,   h.mods & HK_WIN);
     // Written back in the spelling this field will read again, so that opening
-    // a hotkey and pressing OK without touching anything cannot change it.
+    // a hotkey and pressing Set without touching anything cannot change it.
     c.key.stringValue = h.vk ? NS(KeyName(h.vk)) : @"";
     if (c.scopeGlobal)
     {
@@ -309,15 +382,14 @@ static void WatchHotkeyFields(const HotkeyControls& c, NSMutableArray* keep,
     if (c.scopeGlobal) OnChangeAll(@[ c.scopeGlobal, c.scopeWindow ], keep, sync);
 }
 
-// Refuses what cannot be kept, saying why and putting the focus where the
-// fault is. True when the fields can be stored.
+// Refuses what cannot be kept, saying why in the note under the fields and
+// putting the focus where the fault is. True when the fields can be stored.
 static bool CheckHotkeyFields(FRDialog* d, const HotkeyControls& c, bool showHide)
 {
     const dlg::HotkeyFields f = ReadHotkeyFields(c);
     const std::wstring why = dlg::HotkeyRefusal(f, showHide);
     if (why.empty()) return true;
-    Error(d.window, why);
-    Focus(d, f.key.vk != 0 && f.macKey ? (NSView*)c.ctrl : (NSView*)c.key);
+    Refuse(d, c.note, why, f.key.vk != 0 && f.macKey ? (NSView*)c.ctrl : (NSView*)c.key);
     return false;
 }
 
@@ -329,6 +401,10 @@ static bool CheckHotkeyFields(FRDialog* d, const HotkeyControls& c, bool showHid
 // possibly several hotkeys you are looking at - and the note below, because
 // the three kinds do three different things, and an action key is also the
 // only one whose registration comes and goes.
+//
+// A sheet whose button is Set: the key is not taken until it is pressed,
+// because the caller decides what setting it means (and whether a session
+// window has to re-register anything).
 // ---------------------------------------------------------------------------
 
 static void SyncItemHotkeyFields(const HotkeyControls& c, int forWhat)
@@ -395,6 +471,7 @@ bool EditHotkey(NSWindow* parent, const std::wstring& what, Hotkey& hk, int forW
     id typing = OnTyping(c.key, sync);
     d.initialFocus = c.enabled;
 
+    d.okTitle = @"Set";
     __block Hotkey want;
     __weak FRDialog* wd = d;
     d.onCommit = ^BOOL(BOOL) {
@@ -402,7 +479,7 @@ bool EditHotkey(NSWindow* parent, const std::wstring& what, Hotkey& hk, int forW
         want = ReadHotkeyFields(c).key;
         return YES;
     };
-    const BOOL ok = [d runModal:parent];
+    const BOOL ok = [d runSheet:parent];
     StopTyping(typing);
     if (!ok) return false;
     hk = want;
@@ -416,6 +493,11 @@ bool EditHotkey(NSWindow* parent, const std::wstring& what, Hotkey& hk, int forW
 // carrying the action and the key that does it. A row reads as a pair - the
 // action, then its key - so a screen reader gets both together rather than a
 // column of names and a column of keys to hold in your head at once.
+//
+// A sheet whose button is Save. Set Hotkey is a sheet on this sheet, so the
+// question about one key sits on the list it belongs to; Return on a row asks
+// it rather than ending the outer sheet, because FRList takes Return for
+// onActivate before the Save button's key equivalent sees it.
 // ---------------------------------------------------------------------------
 
 bool EditBlockActions(NSWindow* parent, Block& b)
@@ -423,11 +505,13 @@ bool EditBlockActions(NSWindow* parent, Block& b)
     const std::vector<int> actions = BlockActionsFor(b.typeId);
     if (actions.empty()) return false;
 
-    // The keys being edited, apart from the block until OK.
+    // The keys being edited, apart from the block until Save.
     __block std::vector<Hotkey> keys(b.actionKey, b.actionKey + BA_COUNT);
     const std::wstring typeName = b.TypeName();
 
     FRDialog* d = [[FRDialog alloc] initWithTitle:@"Action Hotkeys"];
+    d.okTitle = @"Save";
+    [d addHeading:NS(FormatW(L"Action hotkeys for the %s block", typeName.c_str()))];
     FRList* list = [d addList:@"Actions on this block, and the keys that do them:" rows:5];
     __block NSTextField* note = nil;
 
@@ -482,7 +566,7 @@ bool EditBlockActions(NSWindow* parent, Block& b)
     syncNote();
     d.initialFocus = list.table;
 
-    if (![d runModal:parent]) return false;
+    if (![d runSheet:parent]) return false;
     for (int a = 0; a < BA_COUNT; ++a) b.actionKey[a] = keys[(size_t)a];
     return true;
 }
@@ -500,6 +584,10 @@ bool EditBlockActions(NSWindow* parent, Block& b)
 // and walked with the arrow keys, and whether it shows 24 or 12 hours follows
 // the system; a labelled field reads "Hour, 9" and Up and Down step it, which
 // is the same thing every other number in FastRoute does.
+//
+// A sheet whose button is Add for an event that is not in the schedule yet and
+// Save for one that is. A field that does not read keeps it open, with the
+// line at the bottom saying which and why.
 // ---------------------------------------------------------------------------
 
 static dlg::CivilTime LocalNow()
@@ -518,8 +606,14 @@ static dlg::CivilTime LocalNow()
 
 bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
 {
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Scheduled Event"];
+    // The caller hands over a new event with its id already given, so it is
+    // new exactly when the schedule does not have it yet.
+    const bool isNew = g_store.EventById(e.id) == nullptr;
+    FRDialog* d = [[FRDialog alloc] initWithTitle:isNew ? @"New Scheduled Event"
+                                                        : @"Scheduled Event"];
+    d.okTitle = isNew ? @"Add" : @"Save";
     NSMutableArray* keep = [NSMutableArray array];
+    [d addHeading:d.window.title];
 
     std::vector<int> sessionIds;
     NSMutableArray* names = [NSMutableArray array];
@@ -585,6 +679,7 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
     NSButton* single = [d addCheckbox:@"Remove this event once it has run"
                               checked:e.singleUse];
     NSButton* enabled = [d addCheckbox:@"Event enabled" checked:e.enabled];
+    NSTextField* problem = [d addNote:@""];
 
     void (^sync)(void) = ^{
         const BOOL atTime = On(mode[0]);
@@ -621,9 +716,8 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
         const NSInteger s = session.indexOfSelectedItem;
         if (s < 0 || (size_t)s >= sessionIds.size())
         {
-            Error(wd.window, L"Choose the session this event should run. If the "
-                             L"list is empty, make a session first.");
-            Focus(wd, session);
+            Refuse(wd, problem, L"Choose the session this event should run. If the "
+                                L"list is empty, make a session first.", session);
             return NO;
         }
         w.sessionId = sessionIds[(size_t)s];
@@ -632,8 +726,8 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
         {
             if (!ReadInt(hour, 0, 23, &w.hour) || !ReadInt(minute, 0, 59, &w.minute))
             {
-                Error(wd.window, L"Type the hour as 0 to 23 and the minute as 0 to 59.");
-                Focus(wd, hour);
+                Refuse(wd, problem, L"Type the hour as 0 to 23 and the minute as 0 to 59.",
+                       hour);
                 return NO;
             }
             w.repeat = (int)repeat.indexOfSelectedItem;
@@ -644,9 +738,8 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
                 if (On(dayBox[(NSUInteger)k])) w.weekdays |= (1 << k);
             if (w.repeat == SR_WEEKDAYS && w.weekdays == 0)
             {
-                Error(wd.window, L"Tick at least one day of the week, or choose a "
-                                 L"different kind of repeat.");
-                Focus(wd, dayRow.firstObject);
+                Refuse(wd, problem, L"Tick at least one day of the week, or choose a "
+                                    L"different kind of repeat.", dayRow.firstObject);
                 return NO;
             }
 
@@ -665,9 +758,8 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
             int mins = 0;
             if (!ReadInt(inMin, 1, dlg::kScheduleMaxMinutes, &mins))
             {
-                Error(wd.window, L"Type how many minutes from now it should start, "
-                                 L"from 1 upwards.");
-                Focus(wd, inMin);
+                Refuse(wd, problem, L"Type how many minutes from now it should start, "
+                                    L"from 1 upwards.", inMin);
                 return NO;
             }
             // Turned into a real date and time now, so it means the same thing
@@ -687,17 +779,15 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
             (!ReadInt(stopHour, 0, 23, &w.stopHour) ||
              !ReadInt(stopMinute, 0, 59, &w.stopMinute)))
         {
-            Error(wd.window, L"Type the stopping hour as 0 to 23 and the minute as "
-                             L"0 to 59.");
-            Focus(wd, stopHour);
+            Refuse(wd, problem, L"Type the stopping hour as 0 to 23 and the minute as "
+                                L"0 to 59.", stopHour);
             return NO;
         }
         if (w.stopMode == SS_AFTER &&
             !ReadInt(after, 1, dlg::kScheduleMaxMinutes, &w.afterMinutes))
         {
-            Error(wd.window, L"Type how many minutes it should run for, from 1 "
-                             L"upwards.");
-            Focus(wd, after);
+            Refuse(wd, problem, L"Type how many minutes it should run for, from 1 "
+                                L"upwards.", after);
             return NO;
         }
 
@@ -711,7 +801,7 @@ bool EditScheduleEvent(NSWindow* parent, ScheduleEvent& e)
         return YES;
     };
 
-    if (![d runModal:parent]) return false;
+    if (![d runSheet:parent]) return false;
     e = want;
     return true;
 }
@@ -779,6 +869,10 @@ void OpenRecordFolder(NSWindow* owner, int sessionId, int preferBlock)
 // device's UID is made by the Mac it was plugged into. The name is saved
 // beside it, so an import looks for the name and adopts the UID it finds here
 // - and says plainly which blocks it could not place.
+//
+// The save and open panels are sheets on the window they were asked from, as
+// a Mac document's are, and what happened is said in a sheet after them. None
+// of it waits: the work is done in the panels' completion handlers.
 // ---------------------------------------------------------------------------
 
 static NSString* const kSessionExt = @"fastroute";
@@ -788,6 +882,55 @@ static UTType* SessionFileType()
     // Declared by extension: FastRoute does not export a type of its own, and
     // asking by extension gives a dynamic type that the panels filter on.
     return [UTType typeWithFilenameExtension:kSessionExt];
+}
+
+// Shows a save or open panel as a sheet on `owner` when there is one to hang
+// it on, and as a window of its own otherwise; `done` is told the answer.
+static void RunPanel(NSSavePanel* p, NSWindow* owner, void (^done)(NSModalResponse))
+{
+    NSWindow* host = SheetHost(owner);
+    if (host)
+    {
+        [p beginSheetModalForWindow:host completionHandler:^(NSModalResponse r) {
+            // Off the window before anything else is asked on it: a sheet
+            // cannot begin while the panel's is still ending.
+            [p orderOut:nil];
+            done(r);
+        }];
+        return;
+    }
+    const NSModalResponse r = [p runModal];
+    if (owner && owner.visible) [owner makeKeyAndOrderFront:nil];
+    done(r);
+}
+
+static void WriteSessionFile(NSWindow* owner, const Session& s, const std::wstring& path)
+{
+    const std::string bytes = Utf8(SessionToText(s));
+    NSString* failed = @"The session could not be exported.";
+
+    FILE* f = WFopen(path, "wb");
+    if (!f)
+    {
+        Tell(owner, failed, NS(L"That file could not be written: " + path), true, nil);
+        return;
+    }
+    const bool wrote = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    const bool closed = fclose(f) == 0;
+    if (!wrote || !closed)
+    {
+        Tell(owner, failed, NS(L"That file could not be written: " + path), true, nil);
+        return;
+    }
+
+    // Said rather than left silent: a panel that closes with nothing on
+    // screen is a panel you cannot tell worked.
+    Tell(owner, @"Session exported",
+         NS(FormatW(L"\"%s\" was exported to:\n\n%s\n\nIt holds %zu block%s. Anyone "
+                    L"with FastRoute can import it with Command-I.",
+                    s.name.c_str(), path.c_str(), s.blocks.size(),
+                    s.blocks.size() == 1 ? L"" : L"s")),
+         false, nil);
 }
 
 void ExportSession(NSWindow* owner, const Session& s)
@@ -801,34 +944,16 @@ void ExportSession(NSWindow* owner, const Session& s)
     p.nameFieldStringValue = [NS(dlg::SafeFileName(s.name))
                               stringByAppendingPathExtension:kSessionExt];
     p.canCreateDirectories = YES;
-    const NSModalResponse r = [p runModal];
-    if (owner && owner.visible) [owner makeKeyAndOrderFront:nil];
-    if (r != NSModalResponseOK || !p.URL) return;
 
-    const std::wstring path = WS(p.URL.path);
-    const std::string bytes = Utf8(SessionToText(s));
-
-    FILE* f = WFopen(path, "wb");
-    if (!f)
-    {
-        Error(owner, L"That file could not be written: " + path);
-        return;
-    }
-    const bool wrote = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    const bool closed = fclose(f) == 0;
-    if (!wrote || !closed)
-    {
-        Error(owner, L"That file could not be written: " + path);
-        return;
-    }
-
-    // Said rather than left silent: a dialog that closes with nothing on
-    // screen is a dialog you cannot tell worked.
-    ShowAlert(owner, NS(FormatW(L"\"%s\" was exported to:\n\n%s\n\nIt holds %zu "
-                                L"block%s. Anyone with FastRoute can import it with "
-                                L"Command-I.",
-                                s.name.c_str(), path.c_str(), s.blocks.size(),
-                                s.blocks.size() == 1 ? L"" : L"s")), NO);
+    // A copy, because the panel answers later and the session it was asked
+    // about may have been edited or removed by then; what was exported is
+    // what was there when Export was chosen.
+    const Session copy = s;
+    __weak NSWindow* wo = owner;
+    RunPanel(p, owner, ^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !p.URL) return;
+        WriteSessionFile(wo, copy, WS(p.URL.path));
+    });
 }
 
 // Every device on this Mac, both directions, as UID and name. The one place
@@ -843,34 +968,24 @@ static std::vector<std::pair<std::wstring, std::wstring>> EndpointsHere()
     return out;
 }
 
-int ImportSession(NSWindow* owner)
+static void ImportFrom(NSWindow* owner, const std::wstring& path)
 {
-    NSOpenPanel* p = [NSOpenPanel openPanel];
-    p.title = @"Import a Session from a File";
-    p.prompt = @"Import";
-    p.canChooseFiles = YES;
-    p.canChooseDirectories = NO;
-    p.allowsMultipleSelection = NO;
-    if (UTType* t = SessionFileType()) p.allowedContentTypes = @[ t ];
-    const NSModalResponse r = [p runModal];
-    if (owner && owner.visible) [owner makeKeyAndOrderFront:nil];
-    if (r != NSModalResponseOK || !p.URL) return 0;
-    const std::wstring path = WS(p.URL.path);
+    NSString* failed = @"The session could not be imported.";
 
     // A session is a few kilobytes; one with a great many plugin parameters
     // a few hundred. Anything this size is not one, and reading it to find
     // that out would only be slow.
     if (FileSize(path) > 64ull * 1024 * 1024)
     {
-        Error(owner, L"That file is not a FastRoute session: it is far too large "
-                     L"to be one.");
-        return 0;
+        Tell(owner, failed, @"That file is not a FastRoute session: it is far too "
+                            @"large to be one.", true, nil);
+        return;
     }
     FILE* f = WFopen(path, "rb");
     if (!f)
     {
-        Error(owner, L"That file could not be read: " + path);
-        return 0;
+        Tell(owner, failed, NS(L"That file could not be read: " + path), true, nil);
+        return;
     }
     std::string bytes;
     char buf[65536];
@@ -882,8 +997,8 @@ int ImportSession(NSWindow* owner)
     std::wstring err;
     if (!SessionFromText(dlg::SessionFileText(bytes), s, &err))
     {
-        Error(owner, err);
-        return 0;
+        Tell(owner, failed, NS(err), true, nil);
+        return;
     }
 
     const ImportReport rep = RepointDevices(s, EndpointsHere());
@@ -902,14 +1017,38 @@ int ImportSession(NSWindow* owner)
     RefreshMainList();
     SelectSessionInMainList(s.id);
 
-    // What happened, in full. The devices are the part worth reading.
-    ShowAlert(owner, NS(dlg::ImportReportText(s.name, s.blocks.size(), rep, nameTaken)), NO);
-    OpenSessionWindow(s.id);
-    return s.id;
+    // What happened, in full - the devices are the part worth reading - and
+    // the session opened once it has been read, so that its window does not
+    // come up over the report.
+    const int id = s.id;
+    Tell(owner, @"Session imported",
+         NS(dlg::ImportReportText(s.name, s.blocks.size(), rep, nameTaken)), false,
+         ^{ if (g_store.ById(id)) OpenSessionWindow(id); });
+}
+
+void ImportSession(NSWindow* owner)
+{
+    NSOpenPanel* p = [NSOpenPanel openPanel];
+    p.title = @"Import a Session from a File";
+    p.prompt = @"Import";
+    p.canChooseFiles = YES;
+    p.canChooseDirectories = NO;
+    p.allowsMultipleSelection = NO;
+    if (UTType* t = SessionFileType()) p.allowedContentTypes = @[ t ];
+    __weak NSWindow* wo = owner;
+    RunPanel(p, owner, ^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !p.URL) return;
+        ImportFrom(wo, WS(p.URL.path));
+    });
 }
 
 // ---------------------------------------------------------------------------
 // About
+//
+// About, the notices and the error log are ordinary windows, one of each:
+// asked for again, the open one comes forward. They have nothing to confirm
+// or cancel, so they have no OK; Escape, Command-W and the close box close
+// them.
 // ---------------------------------------------------------------------------
 
 // A file the bundle carries in Resources, as text, or empty.
@@ -922,11 +1061,42 @@ static std::wstring BundledText(NSString* name, NSString* ext)
     return text ? WS(text) : std::wstring();
 }
 
+// Brings the open one of a one-of-a-kind window forward. False when there is
+// none, and the caller makes it.
+static bool BringForward(FRDialog* open)
+{
+    if (!open) return false;
+    [open.window makeKeyAndOrderFront:nil];
+    return true;
+}
+
+// Shows a one-of-a-kind window with Escape closing it, and empties `slot` as
+// it closes. `also` (which may be nil) runs as it closes too.
+static void ShowOnce(FRDialog* d, FRDialog* __strong* slot, NSWindow* near,
+                     void (^also)(void))
+{
+    *slot = d;
+    id escape = CloseOnEscape(d);
+    d.onClose = ^{
+        [NSEvent removeMonitor:escape];
+        if (also) also();
+        *slot = nil;
+    };
+    [d showLive:near];
+}
+
+static FRDialog* g_about = nil;
+static FRDialog* g_notices = nil;
+static FRDialog* g_errorLog = nil;
+static FRDialog* g_settings = nil;
+
 // The licence and every third party notice, in a field that can be walked by
 // line - the notices run to several hundred lines, and reading them is the
 // point of opening them.
-static void ShowNotices(NSWindow* parent)
+static void ShowNotices(NSWindow* near)
 {
+    if (BringForward(g_notices)) return;
+
     std::wstring text = BundledText(@"Third-party notices", @"txt");
     const std::wstring licence = BundledText(@"LICENSE", nil);
     if (text.empty())
@@ -941,11 +1111,13 @@ static void ShowNotices(NSWindow* parent)
     [r setText:NS(text)];
     r.textView.selectedRange = NSMakeRange(0, 0);
     d.initialFocus = r.textView;
-    RunCloseOnly(d, parent);
+    ShowOnce(d, &g_notices, near, nil);
 }
 
 void ShowAboutDialog()
 {
+    if (BringForward(g_about)) return;
+
     std::wstring version = FormatW(L"FastRoute %hs", FASTROUTE_VERSION);
     const char* commit = FASTROUTE_BUILD_COMMIT;
     if (commit[0]) version += FormatW(L", built from commit %hs", commit);
@@ -970,7 +1142,7 @@ void ShowAboutDialog()
     __weak FRDialog* wd = d;
     [d addButton:@"Licence and Notices…" action:^{ ShowNotices(wd.window); }];
     d.initialFocus = r.textView;
-    RunCloseOnly(d, NSApp.keyWindow);
+    ShowOnce(d, &g_about, NSApp.keyWindow, nil);
 }
 
 // ---------------------------------------------------------------------------
@@ -985,6 +1157,8 @@ void ShowAboutDialog()
 
 void ShowErrorLogDialog()
 {
+    if (BringForward(g_errorLog)) return;
+
     FRDialog* d = [[FRDialog alloc] initWithTitle:@"Error Log"];
     FRReadout* r = [d addReadout:@"Errors reported since FastRoute started, oldest first:"
                             rows:16];
@@ -1026,16 +1200,29 @@ void ShowErrorLogDialog()
     fill(YES);
     d.initialFocus = r.textView;
 
-    // Common modes include the modal panel mode the dialog's loop runs in.
+    // In the common modes, so that it keeps up while a sheet or an alert is
+    // up somewhere else - which is when an error is most likely to arrive.
     NSTimer* timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES
                                               block:^(NSTimer*) { fill(NO); }];
     [[NSRunLoop currentRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    RunCloseOnly(d, NSApp.keyWindow);
-    [timer invalidate];
+    ShowOnce(d, &g_errorLog, NSApp.keyWindow, ^{ [timer invalidate]; });
 }
 
 // ---------------------------------------------------------------------------
 // Settings
+//
+// A Mac Settings window: one of it, Command-comma brings it forward, and no
+// OK, Cancel or Apply. Each control puts its setting into effect and saves the
+// document the moment it changes - a checkbox when it is clicked, a text field
+// when Return is pressed or the focus leaves it. Each control writes only its
+// own setting, so a window left open cannot put back a value that has changed
+// elsewhere since (the quit question's "Don't ask again", say).
+//
+// The show and hide hotkey is the one setting that can be refused. It is
+// tried as soon as the fields describe a whole hotkey; if the system will not
+// have it, the fields go back to the key that works and the note under them
+// says why. While they describe half a hotkey - no key, or no modifier - the
+// note says what is missing and which key is still in effect.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -1043,46 +1230,16 @@ void ShowErrorLogDialog()
 //
 // Scanning means loading every module in these folders far enough to ask what
 // is inside, which is other people's code and takes as long as it takes. It
-// runs on its own thread so the dialog stays answerable, and reports back on
-// the main thread rather than touching any control from off it.
+// runs on its own thread so the window stays answerable, and reports back on
+// the main thread rather than touching any control from off it. The plugin
+// layer hops to the main thread for each module it loads, so the main thread
+// is only ever busy for one module at a time; nothing here may wait for the
+// scan on the main thread, because it would be waiting for itself.
 //
-// The scan runs on a thread of its own and the plugin layer hops to the main
-// thread for each module it loads (RunOnMainThread, in the common run loop
-// modes, so it is served while this modal dialog is up). The main thread is
-// therefore only ever busy for one module at a time, and the dialog answers in
-// between. Nothing here may wait for the scan on the main thread: it would be
-// waiting for itself. kScanOnMainThread is left off; it predates that hop.
+// Its result is kept whenever it finishes - there is nothing to cancel any
+// more - even if Settings has been closed in the meantime. The session windows
+// read the new list the next time they come to the front.
 // ---------------------------------------------------------------------------
-
-static const bool kScanOnMainThread = false;
-
-// Runs a block on the main thread while a dialog is up. Not dispatch_async to
-// the main queue: that queue is drained only when the run loop runs in its
-// default mode, and a modal dialog runs it in the modal panel mode, so the
-// block would wait until the dialog had closed - which was found the hard way,
-// with the scan's result arriving after Settings had gone. The common modes
-// include the modal panel mode.
-static void OnMainWhileModal(void (^block)(void))
-{
-    CFRunLoopRef main = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, block);
-    CFRunLoopWakeUp(main);
-}
-
-static std::vector<PluginDesc> ScanFolder(const std::wstring& folder)
-{
-    if (!kScanOnMainThread) return ScanPluginFolder(folder);
-    // Waited for here, on the scan's own thread; the main thread runs it
-    // between events, so the dialog answers again as soon as it returns.
-    __block std::vector<PluginDesc> out;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    OnMainWhileModal(^{
-        out = ScanPluginFolder(folder);
-        dispatch_semaphore_signal(done);
-    });
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    return out;
-}
 
 static std::vector<PluginEntry> ScanFolders(const std::vector<std::wstring>& paths)
 {
@@ -1090,7 +1247,7 @@ static std::vector<PluginEntry> ScanFolders(const std::vector<std::wstring>& pat
     // Audio Units are registered with the system rather than kept in a folder,
     // so every scan includes them, folders or none. Listing them loads nothing.
     std::vector<std::vector<PluginDesc>> lists;
-    for (const std::wstring& p : paths) lists.push_back(ScanFolder(p));
+    for (const std::wstring& p : paths) lists.push_back(ScanPluginFolder(p));
     lists.push_back(ScanAudioUnits());
     for (const std::vector<PluginDesc>& list : lists)
     {
@@ -1121,14 +1278,12 @@ static std::vector<PluginEntry> ScanFolders(const std::vector<std::wstring>& pat
     return found;
 }
 
-// Whether a scan is under way, and whether there is still a dialog to report
-// back to. Shared between the dialog and the scan's completion.
-@interface FRScanState : NSObject
-@property (nonatomic) BOOL scanning;
-@property (nonatomic) BOOL closed;
-@end
-@implementation FRScanState
-@end
+// Whether a scan is under way. Not the window's: Settings can be closed and
+// opened again while one runs, and the new window must not start a second.
+static bool g_scanning = false;
+// The open Settings window's way of hearing that a scan has finished, with
+// what it found and how many folders it looked in; nil while none is open.
+static void (^g_scanFinished)(size_t found, size_t folders) = nil;
 
 static std::vector<std::wstring> ListPaths(FRList* list)
 {
@@ -1137,12 +1292,23 @@ static std::vector<std::wstring> ListPaths(FRList* list)
     return out;
 }
 
-void ShowSettingsDialog(NSWindow* parent)
+static const wchar_t* const kShowHideDoes =
+    L"will show FastRoute when it is hidden, and hide it when it is not, from "
+    L"whatever you are using at the time.";
+static const wchar_t* const kShowHideOff =
+    L"With no global hotkey, FastRoute can only be brought back from its item in "
+    L"the menu bar, or by opening it again.";
+
+void ShowSettingsDialog(NSWindow* near)
 {
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"FastRoute Settings"];
+    if (BringForward(g_settings)) return;
+
+    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Settings"];
+    // Kept by onClose, and so for as long as the window is open.
     NSMutableArray* keep = [NSMutableArray array];
     __weak FRDialog* wd = d;
     const AppSettings& cur = g_store.settings;
+    void (^save)(void) = ^{ SaveStore(wd.window); };
 
     // ---- the show and hide hotkey ----
     [d addNote:@"FastRoute hides to the menu bar with Command-H or the Hide to "
@@ -1151,23 +1317,56 @@ void ShowSettingsDialog(NSWindow* parent)
     HotkeyControls hk;
     AddHotkeyControls(d, hk, @"Use a global show and hide hotkey", false);
     FillHotkeyFields(hk, cur.showHide);
+
+    // The note follows the fields as they change, and says which key is still
+    // in effect while they do not yet describe one that could be.
     void (^syncKey)(void) = ^{
-        SyncHotkeyFields(hk,
-            L"will show FastRoute when it is hidden, and hide it when it is not, "
-                L"from whatever you are using at the time.",
-            L"With no global hotkey, FastRoute can only be brought back from its "
-                L"item in the menu bar, or by opening it again.",
-            nullptr);
+        SyncHotkeyFields(hk, kShowHideDoes, kShowHideOff, nullptr);
+        const dlg::HotkeyFields f = ReadHotkeyFields(hk);
+        if (!dlg::HotkeyRefusal(f, true).empty())
+            hk.note.stringValue = NS(dlg::PendingHotkeyNote(
+                dlg::HotkeyNote(f, kShowHideDoes, kShowHideOff, nullptr),
+                g_store.settings.showHide));
     };
+    // Tries what the fields describe, when they describe a whole hotkey that
+    // is not already the one in effect.
+    void (^applyKey)(void) = ^{
+        const dlg::HotkeyFields f = ReadHotkeyFields(hk);
+        if (!dlg::HotkeyRefusal(f, true).empty()) return;
+        const Hotkey previous = g_store.settings.showHide;
+        if (dlg::SameHotkey(f.key, previous)) return;
+
+        // Tried before it is kept: a hotkey another program already owns
+        // would otherwise be saved and silently do nothing.
+        g_store.settings.showHide = f.key;
+        std::wstring err;
+        if (!ApplyAppHotkey(&err))
+        {
+            g_store.settings.showHide = previous;
+            ApplyAppHotkey(nullptr);
+            FillHotkeyFields(hk, previous);
+            syncKey();
+            hk.note.stringValue = NS(dlg::RefusedHotkeyNote(err, previous));
+            Announce(hk.note.stringValue);
+            return;
+        }
+        save();
+    };
+    void (^keyChanged)(void) = ^{ syncKey(); applyKey(); };
     syncKey();
-    WatchHotkeyFields(hk, keep, syncKey);
+    WatchHotkeyFields(hk, keep, keyChanged);
+    // The note follows every keystroke; the key itself is tried once it has
+    // been typed - on Return, or when the focus leaves the field - so that
+    // "F1" is not registered on the way to "F12".
     id typing = OnTyping(hk.key, syncKey);
+    OnChange(hk.key, keep, keyChanged);
 
     // ---- plugin folders ----
     FRList* plugList = [d addList:@"Plugin folders, searched for CLAP and VST3 effects:"
                              rows:4];
     // An empty list is not helpful when the answer is the same folders on
-    // almost every Mac, so those are offered to begin with.
+    // almost every Mac, so those are offered to begin with. They are kept
+    // once they are scanned, or once one is added or removed.
     std::vector<std::wstring> paths = cur.pluginPaths;
     bool offered = false;
     if (paths.empty()) { paths = DefaultPluginFolders(); offered = !paths.empty(); }
@@ -1186,7 +1385,6 @@ void ShowSettingsDialog(NSWindow* parent)
         Announce(t);
     };
 
-    FRScanState* scan = [FRScanState new];
     __block NSButton* addBtn = nil;
     __block NSButton* removeBtn = nil;
     __block NSButton* scanBtn = nil;
@@ -1195,8 +1393,13 @@ void ShowSettingsDialog(NSWindow* parent)
         removeBtn.enabled = on;
         scanBtn.enabled = on;
     };
+    void (^savePaths)(void) = ^{
+        g_store.settings.pluginPaths = ListPaths(plugList);
+        save();
+    };
 
     void (^addFolder)(void) = ^{
+        if (g_scanning) return;
         std::wstring folder;
         if (PickFolder(wd.window, @"Choose a folder to search for plugins", folder) &&
             !folder.empty())
@@ -1209,47 +1412,49 @@ void ShowSettingsDialog(NSWindow* parent)
                 at = plugList.items.count - 1;
             }
             plugList.selectedRow = (NSInteger)at;
+            savePaths();
             setFound(@"Choose Scan to look in it.");
         }
         Focus(wd, plugList.table);
     };
     void (^removeFolder)(void) = ^{
         const NSInteger sel = plugList.selectedRow;
-        if (sel < 0 || scan.scanning) return;
+        if (sel < 0 || g_scanning) return;
         NSMutableArray* rows = [plugList.items mutableCopy];
         [rows removeObjectAtIndex:(NSUInteger)sel];
         plugList.items = rows;
         if (rows.count)
             plugList.selectedRow = sel < (NSInteger)rows.count ? sel : (NSInteger)rows.count - 1;
+        savePaths();
         setFound(@"Choose Scan to bring the plugin list up to date.");
         Focus(wd, plugList.table);
     };
     void (^startScan)(void) = ^{
+        if (g_scanning) return;
         const std::vector<std::wstring> scanPaths = ListPaths(plugList);
-        scan.scanning = YES;
+        // The folders scanned are the folders kept.
+        g_store.settings.pluginPaths = scanPaths;
+        save();
+        g_scanning = true;
+        // Off the Scan button before it is greyed out, so the focus is not
+        // left on a control that can no longer take it.
+        Focus(wd, plugList.table);
         enablePluginButtons(NO);
         setFound(scanPaths.empty()
                      ? @"Scanning Audio Units..."
                      : NS(FormatW(L"Scanning %zu folder%s and Audio Units...",
                                   scanPaths.size(), scanPaths.size() == 1 ? L"" : L"s")));
 
-        std::thread([scan, scanPaths, setFound, enablePluginButtons, plugList, wd]() {
+        std::thread([scanPaths]() {
             auto result = std::make_shared<std::vector<PluginEntry>>(ScanFolders(scanPaths));
             const size_t folders = scanPaths.size();
-            OnMainWhileModal(^{
-                scan.scanning = NO;
-                // Cancelled while it ran: there is nobody to tell, and the
-                // settings it would have changed were not kept.
-                if (scan.closed) return;
+            // PostToMain rather than the main queue, so that the result is
+            // not held back while a sheet or an alert is up somewhere.
+            PostToMain(^{
+                g_scanning = false;
                 g_store.settings.plugins = *result;
-                enablePluginButtons(YES);
-                setFound(result->empty()
-                    ? NS(FormatW(L"No CLAP or VST3 effects were found in %zu folder%s.",
-                                 folders, folders == 1 ? L"" : L"s"))
-                    : NS(FormatW(L"%zu plugin%s found. They are in the blocks library "
-                                 L"under External Effects.", result->size(),
-                                 result->size() == 1 ? L"" : L"s")));
-                Focus(wd, plugList.table);
+                SaveStore(g_settings ? g_settings.window : nil);
+                if (g_scanFinished) g_scanFinished(result->size(), folders);
             });
         }).detach();
     };
@@ -1261,26 +1466,54 @@ void ShowSettingsDialog(NSWindow* parent)
     plugList.onDelete = ^(NSInteger) { removeFolder(); };
 
     const size_t nPlugins = cur.plugins.size();
-    found = [d addNote:offered
+    found = [d addNote:g_scanning ? @"Scanning..."
+        : offered
         ? @"These are where plugins are usually installed. Choose Scan to see what "
           @"is in them."
         : nPlugins ? NS(FormatW(L"%zu plugin%s from the last scan.", nPlugins,
                                 nPlugins == 1 ? L"" : L"s"))
                    : @"Nothing has been scanned yet."];
+    if (g_scanning) enablePluginButtons(NO);
+    g_scanFinished = ^(size_t n, size_t folders) {
+        enablePluginButtons(YES);
+        setFound(NS(dlg::ScanResultText(n, folders)));
+    };
 
     // ---- recording ----
     [d addNote:@"Default folder for new Recorder blocks. Leave it empty for the "
                @"Music folder."];
     NSTextField* recField = [NSTextField textFieldWithString:NS(cur.recFolder)];
     recField.accessibilityLabel = @"Default folder for new Recorder blocks";
+    recField.cell.sendsActionOnEndEditing = YES;
     [recField.widthAnchor constraintGreaterThanOrEqualToConstant:320].active = YES;
+    __block NSTextField* recNote = nil;
+    // The note beside the field; true when it has something to say.
+    BOOL (^syncRec)(void) = ^BOOL {
+        const std::wstring rec = Trim(WS(recField.stringValue));
+        recNote.stringValue = NS(dlg::RecordFolderNote(
+            rec, rec.empty() || DirectoryExists(ResolveRecordFolder(rec))));
+        return recNote.stringValue.length > 0;
+    };
+    void (^applyRec)(void) = ^{
+        const std::wstring rec = Trim(WS(recField.stringValue));
+        if (rec == g_store.settings.recFolder) return;
+        g_store.settings.recFolder = rec;
+        save();
+        if (syncRec()) Announce(recNote.stringValue);
+    };
+    OnChange(recField, keep, applyRec);
     NSButton* browse = [d makeButton:@"Browse…" action:^{
         std::wstring folder = Trim(WS(recField.stringValue));
         if (PickFolder(wd.window, @"Choose where new Recorder blocks save to", folder))
+        {
             recField.stringValue = NS(folder);
+            applyRec();
+        }
         Focus(wd, recField);
     }];
     [d addRow:@[ recField, browse ]];
+    recNote = [d addNote:@""];
+    syncRec();
 
     // ---- updates, quitting, starting ----
     NSMutableArray* whenItems = [NSMutableArray array];
@@ -1294,72 +1527,52 @@ void ShowSettingsDialog(NSWindow* parent)
     // The checkbox follows the interval, so that "never, quietly" cannot be
     // set: there is nothing to be quiet about when it is never going to look.
     void (^syncUpdate)(void) = ^{ silent.enabled = update.indexOfSelectedItem != UC_NEVER; };
-    OnChange(update, keep, syncUpdate);
+    OnChange(update, keep, ^{
+        syncUpdate();
+        const NSInteger w = update.indexOfSelectedItem;
+        if (w < 0 || w == g_store.settings.updateCheck) return;
+        // The update timer reads this afresh every minute, so nothing has to
+        // be restarted for it.
+        g_store.settings.updateCheck = (int)w;
+        save();
+    });
     syncUpdate();
+    OnChange(silent, keep, ^{
+        g_store.settings.updateSilent = On(silent);
+        save();
+    });
 
     NSButton* confirmExit = [d addCheckbox:@"Ask before quitting while sessions are running"
                                    checked:cur.confirmExit];
+    OnChange(confirmExit, keep, ^{
+        g_store.settings.confirmExit = On(confirmExit);
+        save();
+    });
     NSButton* startHidden = [d addCheckbox:@"Start with the main window hidden in the menu bar"
                                    checked:cur.startHidden];
+    OnChange(startHidden, keep, ^{
+        g_store.settings.startHidden = On(startHidden);
+        save();
+    });
     d.initialFocus = hk.enabled;
 
-    d.onCommit = ^BOOL(BOOL) {
-        if (scan.scanning)
-        {
-            ShowAlert(wd.window, @"The plugin scan is still running. Wait for it to "
-                                 @"finish, or choose Cancel.", NO);
-            return NO;
-        }
-        if (!CheckHotkeyFields(wd, hk, true)) return NO;
-        const Hotkey want = ReadHotkeyFields(hk).key;
+    // The quit question's "Don't ask again" changes a setting shown here, so
+    // the box is read again whenever the window comes back to the front.
+    id becameKey = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSWindowDidBecomeKeyNotification object:d.window queue:nil
+                usingBlock:^(NSNotification*) {
+                    SetOn(confirmExit, g_store.settings.confirmExit);
+                }];
 
-        const std::wstring rec = Trim(WS(recField.stringValue));
-        // Said now rather than when a recording fails to start, which is both
-        // later and further from the thing that caused it. It is a question
-        // and not a refusal: a folder on a drive that is not plugged in at the
-        // moment is a legitimate thing to want.
-        if (!rec.empty() && !DirectoryExists(ResolveRecordFolder(rec)))
-        {
-            if (AskQuestion(wd.window, @"FastRoute",
-                    NS(FormatW(L"%s does not exist at the moment.\n\nNew Recorder "
-                               L"blocks will still be set to it. Keep it anyway?",
-                               rec.c_str())),
-                    @[ @"Keep It", @"Cancel" ]) != 0)
-            {
-                Focus(wd, recField);
-                return NO;
-            }
-        }
-
-        const AppSettings previous = g_store.settings;
-        const NSInteger w = update.indexOfSelectedItem;
-        if (w >= 0) g_store.settings.updateCheck = (int)w;
-        g_store.settings.updateSilent = On(silent);
-        g_store.settings.confirmExit = On(confirmExit);
-        g_store.settings.startHidden = On(startHidden);
-        g_store.settings.showHide = want;
-        g_store.settings.pluginPaths = ListPaths(plugList);
-        g_store.settings.recFolder = rec;
-
-        // Try it before keeping it: a hotkey another program already owns
-        // would otherwise be saved and silently do nothing.
-        std::wstring err;
-        if (!ApplyAppHotkey(&err))
-        {
-            g_store.settings = previous;
-            ApplyAppHotkey(nullptr);
-            Error(wd.window, err.empty() ? std::wstring(L"That hotkey could not be "
-                                                        L"registered.") : err);
-            Focus(wd, hk.key);
-            return NO;
-        }
-        return YES;
-    };
-
-    const BOOL ok = [d runModal:parent];
-    scan.closed = YES;
-    StopTyping(typing);
-    if (ok) SaveStore(parent);
+    ShowOnce(d, &g_settings, near, ^{
+        // A field still being typed in is taken as it stands, as leaving it
+        // would have: its action runs as the editing ends.
+        [wd.window makeFirstResponder:nil];
+        StopTyping(typing);
+        StopTyping(becameKey);
+        g_scanFinished = nil;
+        [keep removeAllObjects];
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,8 +1586,14 @@ void ShowSettingsDialog(NSWindow* parent)
 //
 // The box to stop it asking is the point of asking at all: a confirmation
 // nobody can turn off becomes a key people learn to press without reading,
-// which is worse than not asking. It is in Settings too, so it can be turned
-// back on by somebody who regrets it.
+// which is worse than not asking. It is NSAlert's own suppression checkbox,
+// which VoiceOver reads as part of the alert; and it is in Settings too, so it
+// can be turned back on by somebody who regrets it.
+//
+// A sheet on the window in front when there is one, and an alert of its own
+// otherwise (hidden to the menu bar). Either way the answer is waited for,
+// because the caller - applicationShouldTerminate, or an update about to
+// install - has to have it before it returns.
 // ---------------------------------------------------------------------------
 
 bool ConfirmExitWhileRunning(NSWindow* owner, bool forUpdate)
@@ -1386,27 +1605,47 @@ bool ConfirmExitWhileRunning(NSWindow* owner, bool forUpdate)
         if (SessionRunning(s.id)) running.push_back(dlg::RunningSessionLabel(s.name));
     if (running.empty()) return true;
 
-    FRDialog* d = [[FRDialog alloc] initWithTitle:forUpdate ? @"Install the Update"
-                                                            : @"Quit FastRoute"];
-    // A text view rather than a label, because a label cannot take the focus
-    // and the question is what VoiceOver has to start on.
-    FRReadout* text = [d addReadout:@"" rows:(int)std::min<size_t>(running.size(), 6) + 7];
-    text.textView.accessibilityLabel = forUpdate ? @"Install the update" : @"Quit FastRoute";
-    [text setText:NS(dlg::ConfirmExitText(running, forUpdate))];
-    text.textView.selectedRange = NSMakeRange(0, 0);
-    NSButton* dontAsk = [d addCheckbox:@"Don't ask this again" checked:NO];
-    d.okTitle = forUpdate ? @"Update" : @"Quit";
-    d.cancelTitle = forUpdate ? @"Later" : @"Cancel";
-    // The question first, so that VoiceOver reads what is being asked rather
-    // than starting at the checkbox below it.
-    d.initialFocus = text.textView;
+    NSAlert* a = [[NSAlert alloc] init];
+    a.alertStyle = NSAlertStyleWarning;
+    a.messageText = NS(dlg::ConfirmExitTitle(forUpdate));
+    a.informativeText = NS(dlg::ConfirmExitText(running, forUpdate));
+    // The first is the default, Return. NSAlert gives Escape to a button
+    // called Cancel by itself; Later has to be told.
+    [a addButtonWithTitle:forUpdate ? @"Update" : @"Quit"];
+    NSButton* no = [a addButtonWithTitle:forUpdate ? @"Later" : @"Cancel"];
+    no.keyEquivalent = @"\033";
+    a.showsSuppressionButton = YES;
+    a.suppressionButton.title = @"Don't ask again";
 
-    if (![d runModal:owner]) return false;
+    NSModalResponse answer = NSAlertSecondButtonReturn;
+    if (NSWindow* host = SheetHost(owner))
+    {
+        // The sheet is run modally for itself, so that the answer comes back
+        // here: the completion handler ends the loop with the button pressed.
+        [host makeKeyAndOrderFront:nil];
+        [a beginSheetModalForWindow:host completionHandler:^(NSModalResponse r) {
+            [NSApp stopModalWithCode:r];
+            // stopModal takes effect once the loop has an event to finish
+            // with; this one makes sure there is one, as FRDialog's endWith:
+            // does, should the handler run after the click has been handled.
+            [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                                location:NSZeroPoint modifierFlags:0
+                                               timestamp:0 windowNumber:0 context:nil
+                                                 subtype:0 data1:0 data2:0]
+                     atStart:NO];
+        }];
+        answer = [NSApp runModalForWindow:a.window];
+    }
+    else
+    {
+        answer = [a runModal];
+    }
+    if (answer != NSAlertFirstButtonReturn) return false;
 
     // Only on the way out, and deliberately not when the answer was Cancel:
     // ticking the box and then changing your mind about quitting should not
     // quietly change a setting as well.
-    if (On(dontAsk))
+    if (a.suppressionButton.state == NSControlStateValueOn)
     {
         g_store.settings.confirmExit = false;
         std::wstring err;

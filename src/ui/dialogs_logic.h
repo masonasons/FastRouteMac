@@ -12,6 +12,7 @@
 // Header only, and plain C++, because the test harnesses link the core
 // library and not the application.
 // ---------------------------------------------------------------------------
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,14 @@ inline std::wstring RunningSessionLabel(const std::wstring& name)
     return name.empty() ? std::wstring(L"An unnamed session") : name;
 }
 
+// The exit question's headline: what NSAlert shows in bold and VoiceOver reads
+// first, so it is the question itself, with the details under it.
+inline std::wstring ConfirmExitTitle(bool forUpdate)
+{
+    return forUpdate ? L"Install the update while sessions are running?"
+                     : L"Quit FastRoute while sessions are running?";
+}
+
 // What the exit question says. Names what is running, because "sessions are
 // running" is not enough to decide on when the answer depends on which.
 inline std::wstring ConfirmExitText(const std::vector<std::wstring>& names, bool forUpdate)
@@ -193,10 +202,12 @@ inline std::wstring HotkeyNote(const HotkeyFields& f, const wchar_t* does,
     return note;
 }
 
-// Why the fields cannot be kept as they are, or empty when they can. Said on
-// the way out, because a name that was not understood leaves the key unset,
-// and a hotkey that quietly does nothing is the worst of the outcomes.
-// `showHide` is true for Settings' own key, whose sentence says it is global.
+// Why the fields cannot be kept as they are, or empty when they can. A hotkey
+// sheet says it when its Set button is pressed, and keeps the sheet open;
+// Settings checks it before putting a key into effect. Either way a name that
+// was not understood never becomes a key that is quietly unset, which is the
+// worst of the outcomes. `showHide` is true for Settings' own key, whose
+// sentence says it is global.
 inline std::wstring HotkeyRefusal(const HotkeyFields& f, bool showHide)
 {
     if (!f.key.enabled) return std::wstring();
@@ -215,6 +226,86 @@ inline std::wstring HotkeyRefusal(const HotkeyFields& f, bool showHide)
             : std::wstring(L"Choose at least one of Control, Option, Shift or "
                            L"Command for the hotkey.");
     return std::wstring();
+}
+
+// Whether two hotkeys would register the same thing. A key that is off is off,
+// whatever its fields still remember.
+inline bool SameHotkey(const Hotkey& a, const Hotkey& b)
+{
+    if (a.enabled != b.enabled) return false;
+    if (!a.enabled) return true;
+    return a.mods == b.mods && a.vk == b.vk && a.global == b.global;
+}
+
+// Settings puts its show and hide key into effect as the fields change, so
+// while they hold half a hotkey - no key yet, or no modifier - the note says
+// what is missing and which key is still the one that works.
+inline std::wstring PendingHotkeyNote(const std::wstring& note, const Hotkey& inEffect)
+{
+    if (inEffect.Set())
+        return note + FormatW(L" Until then, %s stays the hotkey.",
+                              HotkeyText(inEffect).c_str());
+    return note + L" Until then, there is no hotkey.";
+}
+
+// What Settings says when the system will not have a hotkey: why, and that
+// the one before it has been put back.
+inline std::wstring RefusedHotkeyNote(const std::wstring& err, const Hotkey& kept)
+{
+    std::wstring note = err.empty() ? std::wstring(L"That hotkey could not be registered.")
+                                    : err;
+    if (kept.Set())
+        note += FormatW(L" %s is still the hotkey.", HotkeyText(kept).c_str());
+    else
+        note += L" There is still no hotkey.";
+    return note;
+}
+
+// ---------------------------------------------------------------------------
+// Settings' other notes
+// ---------------------------------------------------------------------------
+
+// Under the default recording folder. Nothing to say about a folder that is
+// there (or about none, which means the Music folder). A folder that is not is
+// said at once, beside the field, rather than when a recording fails to start,
+// which is both later and further from the cause - and it is a remark, not a
+// refusal: a folder on a drive that is not plugged in at the moment is a
+// legitimate thing to want.
+inline std::wstring RecordFolderNote(const std::wstring& folder, bool exists)
+{
+    if (folder.empty() || exists) return std::wstring();
+    return FormatW(L"%s does not exist at the moment. New Recorder blocks are set "
+                   L"to it all the same, and a recorder makes it when it first "
+                   L"writes there.", folder.c_str());
+}
+
+// What a plugin scan found, said beside the folder list when it finishes.
+inline std::wstring ScanResultText(size_t found, size_t folders)
+{
+    if (found == 0)
+        return FormatW(L"No plugins were found in %zu folder%s or among the Audio "
+                       L"Units.", folders, folders == 1 ? L"" : L"s");
+    return FormatW(L"%zu plugin%s found. They are in the blocks library under "
+                   L"External Effects.", found, found == 1 ? L"" : L"s");
+}
+
+// ---------------------------------------------------------------------------
+// The buttons of the sheets
+// ---------------------------------------------------------------------------
+
+// A Mac sheet's action button says what it does. The name prompt is shared by
+// several questions, and its caption already says which: "New Session" creates,
+// "Rename Block" renames, "Add Application" and "Exclude Application" add to a
+// list. Anything else saves what was typed.
+inline std::wstring NameActionTitle(const std::wstring& caption)
+{
+    auto starts = [&caption](const wchar_t* p) {
+        return caption.compare(0, wcslen(p), p) == 0;
+    };
+    if (starts(L"New"))                       return L"Create";
+    if (starts(L"Rename"))                    return L"Rename";
+    if (starts(L"Add") || starts(L"Exclude")) return L"Add";
+    return L"Save";
 }
 
 // ---------------------------------------------------------------------------

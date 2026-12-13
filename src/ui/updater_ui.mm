@@ -17,8 +17,10 @@
 //
 // One difference from Windows: there, a download had no progress window,
 // because the zip was about a megabyte. A Mac bundle is several times that,
-// so an update somebody asked for shows how far it has got and can be
-// cancelled. An update nobody asked for still shows nothing at all.
+// so an update somebody asked for shows how far it has got, in a window of its
+// own that can be cancelled. An update nobody asked for still shows nothing at
+// all. The question before it is an alert whose buttons say what they do:
+// Download and Install, or Not Now.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -102,17 +104,17 @@ void Install(const UpdateInfo& info, bool silent)
 
 // --- the progress window ---------------------------------------------------
 //
-// Modal, so nothing else can be started while it is up, with the download on
-// a thread of its own. The bar is for the eye; the line of text under it is
-// for VoiceOver, and changes at most once a second so that reading it is not
-// a race against it changing.
+// An ordinary window, not a modal one: the download is on a thread of its own
+// and nothing else has to wait for it. g_busy stays set until it is over, so
+// a second check cannot start a second download meanwhile. Its one button is
+// Cancel (Escape, Command-W and the close box cancel too). The bar is for the
+// eye; the line of text under it is for VoiceOver, and changes at most once a
+// second so that reading it is not a race against it changing.
 
 struct DownloadState
 {
     std::atomic<bool> cancel{ false };
     bool finished = false;               // main thread only
-    bool ok = false;
-    std::wstring err;
     unsigned long long lastShown = 0;    // GetTickCount64, download thread only
 };
 
@@ -125,9 +127,11 @@ std::wstring ProgressText(unsigned long long done, unsigned long long total)
     return FormatW(L"%s downloaded.", SizeText(done).c_str());
 }
 
+// Starts the download and returns; it installs when it has finished, and
+// lets go of g_busy whichever way it ends.
 void DownloadWithProgress(const UpdateInfo& info)
 {
-    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Downloading the update"];
+    FRDialog* d = [[FRDialog alloc] initWithTitle:@"Downloading the Update"];
     [d addNote:NS(FormatW(L"Downloading %s.", Describe(info).c_str()))];
 
     NSProgressIndicator* bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 440, 20)];
@@ -143,34 +147,25 @@ void DownloadWithProgress(const UpdateInfo& info)
 
     NSTextField* line = [d addNote:NS(L"Starting the download.")];
     line.accessibilityLabel = @"Progress";
-    d.initialFocus = line;
-
-    // One button, and it is Cancel. FRDialog always has an OK; here OK is
-    // the only button and is called Cancel, and the window's close box
-    // cancels as well.
-    d.okTitle = @"Cancel";
-    d.cancelTitle = nil;
 
     auto st = std::make_shared<DownloadState>();
-    const std::wstring url = info.zipUrl;
-    const unsigned long long expect = info.zipBytes;
+    __weak FRDialog* wd = d;
+    NSButton* cancel = [d makeButton:@"Cancel" action:^{ [wd closeLive]; }];
+    cancel.keyEquivalent = @"\033";
+    [d addRow:@[ cancel ]];
+    d.initialFocus = line;
 
-    // Escape as well as Return: once the modal loop is running, the button
-    // exists and can be given the key a Cancel button answers to.
-    PostToMain(^{
-        NSMutableArray<NSView*>* todo = [NSMutableArray arrayWithObject:d.window.contentView];
-        while (todo.count)
-        {
-            NSView* v = todo.lastObject;
-            [todo removeLastObject];
-            if ([v isKindOfClass:[NSButton class]] &&
-                [((NSButton*)v).title isEqualToString:@"Cancel"])
-                ((NSButton*)v).keyEquivalent = @"\033";
-            [todo addObjectsFromArray:v.subviews];
-        }
-    });
+    // However the window goes - Cancel, Escape, the close box - before the
+    // download has finished, that is a cancel. The thread notices at its next
+    // progress call, and the half-written file is removed by DownloadUpdate on
+    // its way out.
+    d.onClose = ^{
+        if (!st->finished) st->cancel.store(true);
+    };
+    [d showLive:Owner()];
 
-    std::thread([st, url, expect, d, bar, line] {
+    const UpdateInfo copy = info;
+    std::thread([st, copy, d, bar, line] {
         auto progress = [st, bar, line](unsigned long long done, unsigned long long total) {
             if (st->cancel.load()) return false;
             const unsigned long long now = GetTickCount64();
@@ -196,32 +191,26 @@ void DownloadWithProgress(const UpdateInfo& info)
             return true;
         };
         std::wstring err;
-        const bool ok = DownloadUpdate(url, progress, &err, expect);
+        const bool ok = DownloadUpdate(copy.zipUrl, progress, &err, copy.zipBytes);
         PostToMain(^{
             st->finished = true;
-            st->ok = ok;
-            st->err = err;
-            [d endWith:YES];
+            const bool cancelled = st->cancel.load();
+            [d closeLive];
+            if (!cancelled)
+            {
+                if (!ok)
+                    Fail(false, err.empty() ? std::wstring(L"The update could not be "
+                                                           L"downloaded.")
+                                            : err);
+                else
+                {
+                    RememberDownload(copy);
+                    Install(copy, false);
+                }
+            }
+            g_busy.store(false);
         });
     }).detach();
-
-    [d runModal:Owner()];
-
-    if (!st->finished)
-    {
-        // Cancelled. The thread notices at its next progress call, and the
-        // half-written file is removed by DownloadUpdate on its way out.
-        st->cancel.store(true);
-        return;
-    }
-    if (!st->ok)
-    {
-        Fail(false, st->err.empty() ? std::wstring(L"The update could not be downloaded.")
-                                    : st->err);
-        return;
-    }
-    RememberDownload(info);
-    Install(info, false);
 }
 
 // --- one check, start to finish --------------------------------------------
@@ -303,8 +292,12 @@ void Answered(const UpdateInfo& info, bool silent, bool asked)
                                    @[ @"Download and Install", @"Not Now" ]);
     if (answer == 0)
     {
-        if (AlreadyDownloaded(info)) Install(info, false);
-        else                         DownloadWithProgress(info);
+        if (!AlreadyDownloaded(info))
+        {
+            DownloadWithProgress(info);     // lets go of g_busy when it is over
+            return;
+        }
+        Install(info, false);
     }
     g_busy.store(false);
 }
