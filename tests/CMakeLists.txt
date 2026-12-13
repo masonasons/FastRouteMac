@@ -13,3 +13,4 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+fr_test(test_block_dialogs test_block_dialogs.cpp)
