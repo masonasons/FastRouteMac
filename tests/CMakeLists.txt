@@ -32,3 +32,4 @@ fr_test(test_shell test_shell.mm ${CMAKE_SOURCE_DIR}/src/ui/hotkeys.mm
 target_compile_options(test_shell PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_include_directories(test_shell PRIVATE ${CMAKE_SOURCE_DIR}/src/ui)
 fr_test(test_dialogs_logic test_dialogs_logic.cpp)
+fr_test(test_block_dialogs test_block_dialogs.cpp)
