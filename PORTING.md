@@ -79,7 +79,7 @@ create windows, or touch the user's `sessions.json`.
   Control+Option belongs to VoiceOver.
 * **Menu shortcuts** follow the Mac: Ctrl+N becomes Command-N and so on. Hide to
   the menu bar is Command-H (the Mac's own Hide, repurposed). Settings is
-  Command-comma. Apply in a dialog is Command-Shift-A.
+  Command-comma. Block parameters and Settings are live windows with no OK/Apply/Cancel; prompts are sheets with buttons named for their action.
 * **The tray** is an `NSStatusItem`, present only while hidden, as on Windows.
 * **Settings** live in `~/Library/Application Support/FastRoute`, or beside
   `FastRoute.app` if a `sessions.json` is already there (portable mode).
