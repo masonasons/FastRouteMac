@@ -13,3 +13,10 @@ function(fr_test name)
 endfunction()
 
 fr_test(test_model test_model.cpp)
+
+# The shell's key mapping and the scheduler's clock, compiled in from the
+# application's own sources; the harness stands in for what they call.
+fr_test(test_shell test_shell.mm ${CMAKE_SOURCE_DIR}/src/ui/hotkeys.mm
+        ${CMAKE_SOURCE_DIR}/src/ui/scheduler.mm)
+target_compile_options(test_shell PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+target_include_directories(test_shell PRIVATE ${CMAKE_SOURCE_DIR}/src/ui)

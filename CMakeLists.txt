@@ -106,9 +106,12 @@ option(FASTROUTE_ALLOW_UNRESOLVED "Link with unresolved symbols (port in progres
 
 option(FASTROUTE_APP "Build the application bundle" ON)
 if (FASTROUTE_APP)
+# The readme, changelog and notices go into Resources, where Help > FastRoute
+# Help opens the readme from.
+file(GLOB FASTROUTE_DOCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/docs/*.txt)
 add_executable(FastRoute MACOSX_BUNDLE ${FASTROUTE_UI_SOURCES}
-    resources/FastRoute.icns)
-set_source_files_properties(resources/FastRoute.icns PROPERTIES
+    resources/FastRoute.icns ${FASTROUTE_DOCS})
+set_source_files_properties(resources/FastRoute.icns ${FASTROUTE_DOCS} PROPERTIES
     MACOSX_PACKAGE_LOCATION Resources)
 file(READ src/version.h _ver)
 string(REGEX MATCH "#define FASTROUTE_VERSION +\"([^\"]+)\"" _m "${_ver}")
