@@ -41,11 +41,8 @@ behaving the same way, unless a section below says how macOS differs.
 | plugins | `src/plugins/clap_host.mm`, `vst3_host.mm`, `scan.cpp` | the same names |
 | ui | `src/ui/*.mm` (see `src/ui/app.h` for who implements what) | `ui_*.cpp`, `tray.cpp`, `main.cpp`, `scheduler.cpp` |
 
-While an area is listed in `FASTROUTE_PENDING` (top-level `CMakeLists.txt`),
-its stub `src/stubs/<area>_stub.mm` is built instead of its real files. When an
-area's real files compile, remove it from `FASTROUTE_PENDING` and delete its
-stub. `FASTROUTE_ALLOW_UNRESOLVED` lets the app and the harnesses link with
-symbols from unfinished areas left unresolved; it is switched off at the end.
+The areas were ported in parallel behind stubs; all of them have landed, the
+stubs are gone, and everything links with no unresolved symbols.
 
 ## Building
 

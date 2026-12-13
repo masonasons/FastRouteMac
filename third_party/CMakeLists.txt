@@ -300,7 +300,6 @@ file(WRITE ${LAME_CONFIG_DIR}/config.h "
 #define TAKEHIRO_IEEE754_HACK 1
 #define USE_FAST_LOG 1
 #define LAME_LIBRARY_BUILD 1
-#define DECODE_ON_THE_FLY 0
 #define ieee754_float32_t float
 #define PACKAGE \"lame\"
 #define VERSION \"3.100\"

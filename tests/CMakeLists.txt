@@ -4,11 +4,6 @@ function(fr_test name)
     add_executable(${name} ${ARGN} harness.cpp)
     target_link_libraries(${name} PRIVATE fastroute_core)
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    # While parts of the port are still stubs, a harness links with whatever
-    # it does not call left unresolved, so each area can be checked on its own.
-    if (FASTROUTE_ALLOW_UNRESOLVED)
-        target_link_options(${name} PRIVATE -Wl,-undefined,dynamic_lookup)
-    endif()
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -21,9 +16,6 @@ fr_test(test_coreaudio test_coreaudio.cpp)
 add_executable(live_render live_render.cpp harness.cpp)
 target_link_libraries(live_render PRIVATE fastroute_core)
 target_include_directories(live_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-if (FASTROUTE_ALLOW_UNRESOLVED)
-    target_link_options(live_render PRIVATE -Wl,-undefined,dynamic_lookup)
-endif()
 
 # The shell's key mapping and the scheduler's clock, compiled in from the
 # application's own sources; the harness stands in for what they call.
@@ -36,3 +28,5 @@ fr_test(test_block_dialogs test_block_dialogs.cpp)
 fr_test(test_plugins test_plugins.cpp)
 fr_test(test_net test_net.cpp)
 fr_test(test_updater test_updater.cpp)
+fr_test(test_recorder test_recorder.cpp)
+fr_test(test_stream test_stream.cpp)

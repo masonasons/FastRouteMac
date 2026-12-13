@@ -762,9 +762,9 @@ const std::vector<int>& RecFormatDepths(RecFormat fmt);
 // the format has no bitrate at all.
 //
 // The rate is a parameter because for Ogg Vorbis the two are not independent:
-// libvorbis refuses 192 kbps at 22050 Hz outright. MP3 and AAC never refuse -
-// they take the nearest their encoder advertises - so for those this is the
-// whole list whatever the rate.
+// libvorbis refuses 192 kbps at 22050 Hz outright. On macOS the same is true
+// of the other two: LAME takes no more than 160 kbps at 32 kHz and below, and
+// the AAC encoder's bitrates are asked of AudioToolbox for each rate.
 std::vector<int> RecFormatBitrates(RecFormat fmt, int rateHz);
 // Whether libvorbis will set up for this pair at all. Lives with the Vorbis
 // encoder, in oggout.cpp, and is asked by the two lists above.

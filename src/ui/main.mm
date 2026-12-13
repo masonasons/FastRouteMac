@@ -19,6 +19,7 @@
 // The distributed notification a second FastRoute posts to ask the one already
 // running to show itself. Its object is the lock file's path, so that only
 // the copy holding that lock answers (see SoleInstanceLockPath).
+extern NSString* const FRShowRequestNotification;
 NSString* const FRShowRequestNotification = @"net.fastroute.FastRoute.ShowWindow";
 
 // ---------------------------------------------------------------------------

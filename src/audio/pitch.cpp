@@ -2,9 +2,13 @@
 
 // Signalsmith Stretch is built with its own warning settings in mind and this
 // project is built with /W3; wrapping the include keeps our warnings ours.
+#if defined(_MSC_VER)
 #pragma warning(push, 0)
+#endif
 #include <signalsmith-stretch.h>
+#if defined(_MSC_VER)
 #pragma warning(pop)
+#endif
 
 #include <cmath>
 #include <vector>

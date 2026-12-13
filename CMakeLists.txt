@@ -37,24 +37,20 @@ add_subdirectory(third_party)
 # The core: everything that is not a window. A library of its own so that the
 # test harnesses under tests/ link exactly what the application runs.
 # ---------------------------------------------------------------------------
-# Each platform area of the port, with the files that make it up. While an
-# area is listed in FASTROUTE_PENDING its stub under src/stubs/ is built in its
-# place, so the rest of the tree compiles and links around work in progress.
-set(AREA_coreaudio src/audio/devices.mm src/audio/capture.mm src/audio/interface.mm)
-set(AREA_taps      src/audio/taps.mm src/audio/foreground.mm)
-set(AREA_media     src/audio/stream.mm src/audio/recorder.cpp src/audio/encoders.mm
-                   src/audio/oggout.cpp)
-set(AREA_net       src/audio/net.cpp src/updater.cpp)
-set(AREA_plugins   src/plugins/clap_host.mm src/plugins/vst3_host.mm src/plugins/scan.cpp
-                   src/plugins/au_host.mm)
-set(FASTROUTE_PENDING media)
-
 set(CORE_SOURCES
     src/util.cpp
     src/model.cpp
     src/json.cpp
     src/platform/platform.mm
     src/platform/tone.mm
+    # Core Audio devices, device capture and output, audio interface blocks
+    src/audio/devices.mm
+    src/audio/capture.mm
+    src/audio/interface.mm
+    # Process taps and the foreground application
+    src/audio/taps.mm
+    src/audio/foreground.mm
+    # The graph and its effects, shared with the Windows build
     src/audio/normalise.cpp
     src/audio/buffer.cpp
     src/audio/engine.cpp
@@ -63,17 +59,23 @@ set(CORE_SOURCES
     src/audio/dynamics.cpp
     src/audio/pitch.cpp
     src/audio/plugfx.cpp
+    # Streams and recording
+    src/audio/stream.mm
+    src/audio/recorder.cpp
+    src/audio/encoders.mm
+    src/audio/oggout.cpp
+    # Networked audio and the updater
+    src/audio/net.cpp
     src/audio/netcodec.cpp
     src/audio/netsend.cpp
     src/audio/netrecv.cpp
+    src/updater.cpp
+    # External plugins
+    src/plugins/clap_host.mm
+    src/plugins/vst3_host.mm
+    src/plugins/au_host.mm
+    src/plugins/scan.cpp
 )
-foreach(area coreaudio taps media net plugins)
-    if (area IN_LIST FASTROUTE_PENDING)
-        list(APPEND CORE_SOURCES src/stubs/${area}_stub.mm)
-    else()
-        list(APPEND CORE_SOURCES ${AREA_${area}})
-    endif()
-endforeach()
 
 add_library(fastroute_core STATIC ${CORE_SOURCES})
 target_include_directories(fastroute_core PUBLIC src)
@@ -100,12 +102,6 @@ target_link_libraries(fastroute_core PUBLIC
 # Every .mm under src/ui is part of the application.
 file(GLOB FASTROUTE_UI_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/ui/*.mm)
 
-# While the port is being put together, pieces arrive separately: leaving
-# unresolved symbols to run time lets each piece be built and tried before the
-# rest exist. Switched off once nothing is pending, so a missing function is a
-# link error rather than a crash.
-option(FASTROUTE_ALLOW_UNRESOLVED "Link with unresolved symbols (port in progress)" ON)
-
 option(FASTROUTE_APP "Build the application bundle" ON)
 if (FASTROUTE_APP)
 # The readme, changelog, third party notices and licence go into Resources:
@@ -131,9 +127,6 @@ target_compile_options(FastRoute PRIVATE -fobjc-arc -Wall -Wno-unused-variable
     -Wno-unused-function)
 # UniformTypeIdentifiers: the Export and Import panels filter on UTType.
 target_link_libraries(FastRoute PRIVATE fastroute_core "-framework UniformTypeIdentifiers")
-if (FASTROUTE_ALLOW_UNRESOLVED)
-    target_link_options(FastRoute PRIVATE -Wl,-undefined,dynamic_lookup)
-endif()
 
 # Ad-hoc signed with the entitlements, so that the audio input and process
 # tap permissions are asked for under a stable identity rather than a fresh
