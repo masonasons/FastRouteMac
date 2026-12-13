@@ -128,12 +128,20 @@ target_compile_options(FastRoute PRIVATE -fobjc-arc -Wall -Wno-unused-variable
 # UniformTypeIdentifiers: the Export and Import panels filter on UTType.
 target_link_libraries(FastRoute PRIVATE fastroute_core "-framework UniformTypeIdentifiers")
 
-# Ad-hoc signed with the entitlements, so that the audio input and process
-# tap permissions are asked for under a stable identity rather than a fresh
-# one every build. A Developer ID can be substituted for "-" when distributing.
+# Signed with the entitlements and the hardened runtime, so that the audio
+# input and process tap permissions are asked for under a stable identity.
+# Ad hoc ("-") by default, which is enough to run it here; a release build
+# passes a Developer ID, and then gets a secure timestamp too, which
+# notarisation requires. Not --deep: the bundle holds no nested code of its
+# own, and Apple advises against signing that way.
 set(FASTROUTE_SIGN_IDENTITY "-" CACHE STRING "codesign identity")
+if (FASTROUTE_SIGN_IDENTITY STREQUAL "-")
+    set(FASTROUTE_SIGN_TIMESTAMP --timestamp=none)
+else()
+    set(FASTROUTE_SIGN_TIMESTAMP --timestamp)
+endif()
 add_custom_command(TARGET FastRoute POST_BUILD
-    COMMAND codesign --force --deep --options runtime
+    COMMAND codesign --force --options runtime ${FASTROUTE_SIGN_TIMESTAMP}
             --entitlements ${CMAKE_SOURCE_DIR}/resources/FastRoute.entitlements
             --sign "${FASTROUTE_SIGN_IDENTITY}" $<TARGET_BUNDLE_DIR:FastRoute>
     VERBATIM)

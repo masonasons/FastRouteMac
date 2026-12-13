@@ -36,8 +36,27 @@ Xcode (or the Command Line Tools), CMake 3.20 or later and Ninja.
 
 The application is `build/FastRoute.app`, signed ad hoc with the hardened
 runtime. Pass `-DFASTROUTE_SIGN_IDENTITY="Developer ID Application: ..."` to sign
-it for distribution. `./dist.sh` builds and zips the app with the documentation
-into `dist/`.
+it for distribution (with a secure timestamp). `./dist.sh` builds and zips the
+app with the documentation into `dist/`.
+
+### Releases
+
+Every push to `main` builds the universal app on GitHub, runs the tests, signs
+it with the Developer ID, notarises it with Apple, staples the ticket, checks it
+with Gatekeeper, and replaces the `latest` release with
+`FastRoute-macOS.zip` - which is what the in-app updater downloads. The
+workflow is `.github/workflows/build.yml`. It needs these repository secrets:
+
+| Secret | What |
+|--------|------|
+| `MACOS_CERT_P12_B64` | the Developer ID Application certificate and its private key, exported as .p12, base64 |
+| `MACOS_CERT_PASSWORD` | that .p12's password |
+| `MACOS_SIGN_IDENTITY` | optional: the identity's full name; found in the .p12 if not set |
+| `ASC_KEY_P8_B64` | an App Store Connect API key (.p8), base64, for notarytool |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID` | that key's id and its issuer id |
+
+Without them a push still builds and tests, but nothing is published: an
+unsigned build never reaches the updater.
 
 Dependencies are fetched at configure time and pinned, exactly as in the
 Windows build, plus LAME for MP3 recording (macOS decodes MP3 but has never

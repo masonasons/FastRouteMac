@@ -43,6 +43,53 @@ jobs:
           # from nothing.
           restore-keys: build-${{ runner.os }}-universal-
 
+      # The Developer ID certificate goes into a keychain of its own, made for
+      # this run and gone with the runner, so codesign can find it without the
+      # login keychain or a password prompt. Without the secrets - a fork, or
+      # before they are set - the build is signed ad hoc, tested, and kept as
+      # an artifact, but never published: nothing unsigned reaches the updater.
+      - name: Signing certificate
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        if: env.CERT_B64 != ''
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$CERT_B64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          # The identity's full name, or failing that the Developer ID in
+          # the keychain just made - there is only the one.
+          if [ -z "$SIGN_IDENTITY" ]; then
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+              | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)
+          fi
+          if [ -z "$SIGN_IDENTITY" ]; then echo "No Developer ID Application identity in the certificate."; exit 1; fi
+          echo "SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
+
+      # The App Store Connect API key notarytool signs in with.
+      - name: Notarisation key
+        env:
+          KEY_B64: ${{ secrets.ASC_KEY_P8_B64 }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        if: env.KEY_B64 != ''
+        run: |
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+          {
+            echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8"
+            echo "ASC_KEY_ID=$KEY_ID"
+            echo "ASC_ISSUER_ID=$ISSUER_ID"
+          } >> "$GITHUB_ENV"
+
       # Universal, so one zip runs on Apple silicon and on Intel. No -G: the
       # default generator is always there, where Ninja is not on every image.
       - name: Configure
@@ -51,6 +98,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
           -DFASTROUTE_TESTS=ON
+          "-DFASTROUTE_SIGN_IDENTITY=${SIGN_IDENTITY:--}"
 
       - name: Build
         run: cmake --build build --parallel
@@ -64,6 +112,35 @@ jobs:
         run: |
           lipo -info build/FastRoute.app/Contents/MacOS/FastRoute
           lipo build/FastRoute.app/Contents/MacOS/FastRoute -verify_arch arm64 x86_64
+
+      # Notarised: Apple scans the signed build, and the ticket it issues is
+      # stapled to the app so Gatekeeper can check it offline. Only with a
+      # real signature and the key - and then a rejection fails the build, with
+      # Apple's log printed, rather than publishing something Gatekeeper will
+      # refuse.
+      - name: Notarise
+        if: env.SIGN_IDENTITY != '' && env.ASC_KEY_PATH != ''
+        run: |
+          set -e
+          codesign --verify --strict --verbose=2 build/FastRoute.app
+          codesign -dv --verbose=2 build/FastRoute.app 2>&1 | grep -E 'Authority=Developer ID Application|flags=.*runtime|Timestamp='
+          ditto -c -k --keepParent build/FastRoute.app "$RUNNER_TEMP/notarise.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarise.zip" \
+            --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+            --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notary.json" || true
+          cat "$RUNNER_TEMP/notary.json"
+          status=$(plutil -extract status raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || echo unknown)
+          if [ "$status" != "Accepted" ]; then
+            id=$(plutil -extract id raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || true)
+            [ -n "$id" ] && xcrun notarytool log "$id" \
+              --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" || true
+            echo "Notarisation was not accepted (status: $status)."
+            exit 1
+          fi
+          xcrun stapler staple build/FastRoute.app
+          xcrun stapler validate build/FastRoute.app
+          spctl --assess --type execute --verbose=4 build/FastRoute.app
+          echo "NOTARISED=true" >> "$GITHUB_ENV"
 
       - name: Read the version
         id: version
@@ -85,6 +162,11 @@ jobs:
           unzip -l release/FastRoute-macOS.zip | grep -q ' FastRoute.app/Contents/MacOS/FastRoute$'
           ls -la release/
 
+      - name: Say why nothing was published
+        if: github.ref == 'refs/heads/main' && env.NOTARISED != 'true'
+        run: |
+          echo "::warning::Not published: the build was not signed and notarised. Set the MACOS_CERT_P12_B64, MACOS_CERT_PASSWORD, ASC_KEY_P8_B64, ASC_KEY_ID and ASC_ISSUER_ID secrets (MACOS_SIGN_IDENTITY is optional)."
+
       - name: Upload the zip
         uses: actions/upload-artifact@v4
         with:
@@ -93,7 +175,7 @@ jobs:
 
       # Replaced rather than added to, so "latest" is always exactly one build.
       - name: Remove the previous latest
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && env.NOTARISED == 'true'
         run: gh release delete latest --yes --cleanup-tag || true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -105,7 +187,7 @@ jobs:
       # commit, which is exact, and by version when the running copy was built
       # without one.
       - name: Publish latest
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && env.NOTARISED == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -129,11 +211,9 @@ jobs:
             ~/Library/Application Support/FastRoute, or beside the app if a
             sessions.json is already there.
 
-            macOS 14.2 or later, Apple silicon or Intel. The build is signed
-            ad hoc rather than by a registered developer, so the first time
-            it is opened macOS refuses it; allow it from System Settings >
-            Privacy & Security > Open Anyway. Updates installed from inside
-            FastRoute do not ask again.
+            macOS 14.2 or later, Apple silicon or Intel. Signed with a
+            Developer ID and notarised by Apple, so it opens without a
+            Gatekeeper warning.
           files: release/FastRoute-macOS.zip
           prerelease: true
           make_latest: false
