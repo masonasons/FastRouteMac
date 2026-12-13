@@ -180,6 +180,9 @@ bool SyncLocked(Hub& h, std::wstring* err)
     h.openIn = wantIn;
     h.openOut = wantOut;
     if (!wantIn && !wantOut) return true;
+    // The buffer size is the block's own setting (AsioSetBufferFrames), as it
+    // was the driver's on Windows, so the stream leaves it alone.
+    h.stream.SetLowLatency(false);
     h.running = h.stream.Start(h.uid, wantOut, wantIn, wantOut, &h, err);
     return h.running;
 }
@@ -426,6 +429,8 @@ public:
             // silence so the first read is a cushion rather than a gap.
             m_ring.reset(new Ring((size_t)RingFramesFor(rate), (size_t)MaxBacklogFor(rate),
                                   (size_t)TargetBacklogFor(rate)));
+            m_ring->SetAdaptiveCushion((size_t)PrimeFramesFor(rate),
+                                       (size_t)CushionMostFor(rate));
             m_ring->PrimeSilence((size_t)PrimeFramesFor(rate));
         }
         m_period.store(buffer);

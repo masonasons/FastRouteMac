@@ -164,6 +164,31 @@ UInt32 BufferFrameSize(AudioObjectID dev)
     return n;
 }
 
+void RequestLowLatency(AudioObjectID dev)
+{
+    Float64 rate = 0;
+    Get(dev, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &rate);
+    if (rate <= 0) rate = 48000;
+    // About 5 ms, as a power of two: 256 at 44.1 or 48 kHz, 512 at 96 kHz.
+    UInt32 want = 64;
+    while (want < 8192 && (double)want * 2 <= rate * 0.0055) want *= 2;
+
+    AudioValueRange range = {};
+    if (Get(dev, kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal,
+            &range))
+    {
+        if (want < (UInt32)range.mMinimum) want = (UInt32)range.mMinimum;
+        if (range.mMaximum > 0 && want > (UInt32)range.mMaximum) want = (UInt32)range.mMaximum;
+    }
+    // Only ever down: a device something else has set shorter stays shorter.
+    const UInt32 now = BufferFrameSize(dev);
+    if (now && now <= want) return;
+    AudioObjectPropertyAddress a = { kAudioDevicePropertyBufferFrameSize,
+                                     kAudioObjectPropertyScopeGlobal,
+                                     kAudioObjectPropertyElementMain };
+    AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof(want), &want);
+}
+
 UInt32 EdgeLatencyFrames(AudioObjectID dev, bool input)
 {
     const AudioObjectPropertyScope scope = ScopeFor(input);
@@ -472,6 +497,9 @@ void DeviceStream::SwitchOff(AudioObjectID dev, bool input)
 
 bool DeviceStream::OpenOn(AudioObjectID dev, std::wstring* err)
 {
+    // Before Prepare, which reads the buffer size to size the client's
+    // conversion and to say what the latency is.
+    if (m_lowLatency) RequestLowLatency(dev);
     std::wstring why;
     if (!m_client->Prepare(dev, &why))
     {

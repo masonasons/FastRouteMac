@@ -30,10 +30,18 @@ static const int kMaxRenderBlock = 4096;
 // device's own. The prime is the cushion we start with; the backlog ceiling is
 // the hard limit, past which the oldest audio is dropped rather than letting
 // latency creep upwards.
-inline int RingFramesFor(int rate)   { return rate / 5;  }  // 200 ms capacity
-inline int MaxBacklogFor(int rate)   { return rate / 20; }  // 50 ms hard ceiling
-inline int TargetBacklogFor(int rate){ return rate / 50;  }  // 20 ms working point
-inline int PrimeFramesFor(int rate)  { return rate / 50;  }  // 20 ms cushion
+//
+// Smaller than the Windows build's (a 20 ms cushion, 50 ms ceiling). WASAPI
+// delivered capture in 10 ms packets and a 10 ms cushion broke up there; Core
+// Audio delivers a device's cycle - asked to be about 5 ms - on time, so 8 ms
+// is a cycle and a half of margin. It is a starting point rather than a bet:
+// a device ring grows its cushion by itself the moment one runs dry (see
+// Ring::SetAdaptiveCushion), up to CushionMostFor.
+inline int RingFramesFor(int rate)   { return rate / 5;  }   // 200 ms capacity
+inline int MaxBacklogFor(int rate)   { return rate / 25; }   // 40 ms hard ceiling
+inline int TargetBacklogFor(int rate){ return rate / 125; }  // 8 ms working point
+inline int PrimeFramesFor(int rate)  { return rate / 125; }  // 8 ms cushion
+inline int CushionMostFor(int rate)  { return rate * 3 / 100; } // grows to 30 ms
 
 // ---------------------------------------------------------------------------
 // Endpoint / process enumeration
@@ -239,6 +247,23 @@ public:
     size_t Read(float* dst, size_t frames);   // resamples; zero-fills shortfall
     void PrimeSilence(size_t frames);
     size_t Count();
+
+    // A ring between two sound cards rather than in front of a network.
+    //
+    // Two things change. The cushion is `cushion` to begin with and grows by
+    // a step each time the ring runs dry mid-read, up to `most` - so a device
+    // that is well behaved keeps the small one, and one that is not pays for
+    // the margin it turned out to need, once, rather than clicking for the
+    // rest of the session. And the drift correction is engaged once the depth
+    // has sat well away from the cushion for a while, which is what two
+    // crystals a few parts per million apart do: without that, the depth
+    // crept to the ceiling (latency rising the whole time) and dropped audio,
+    // or crept to nothing and clicked, because the only other way it engages
+    // is a rate a whole percent out. Network and stream rings, whose depth
+    // moves by a packet all the time, keep that more cautious rule.
+    void SetAdaptiveCushion(size_t cushion, size_t most);
+    // The cushion now, or 0 for a ring that is not adaptive.
+    size_t Cushion() const { return m_cushion.load(); }
     // Depth seen at the last read, which is how old the audio handed out then
     // was. Sampling Count() from another thread just races the drain.
     size_t Depth() const { return m_depth.load(); }
@@ -274,6 +299,15 @@ private:
     unsigned long long m_measIn = 0, m_measOut = 0;
     float m_hist[kChannels] = { 0.0f };   // frame before the read position
 
+    // Adaptive cushion; see SetAdaptiveCushion. Zero when not adaptive.
+    std::atomic<size_t> m_cushion{ 0 };
+    size_t m_cushionMost = 0;
+    // Depth while measuring, to tell drift from jitter, and how many windows
+    // running it has been well off the cushion.
+    double m_depthSum = 0.0;
+    unsigned m_depthReads = 0;
+    unsigned m_offWindows = 0;
+
     std::atomic<unsigned> m_glitches{ 0 };
     std::atomic<unsigned long long> m_framesIn{ 0 }, m_framesOut{ 0 };
     std::atomic<size_t> m_depth{ 0 };
@@ -303,7 +337,13 @@ public:
 
     // Drops whatever accumulated while the rest of the graph was still being
     // built, so the stream starts at the cushion instead of that backlog.
-    virtual void Resync() { m_ring.Clear(); m_ring.PrimeSilence(m_prime); }
+    // An adaptive ring primes to whatever its cushion has grown to.
+    virtual void Resync()
+    {
+        m_ring.Clear();
+        const size_t c = m_ring.Cushion();
+        m_ring.PrimeSilence(c ? c : m_prime);
+    }
 
     // Pushes the block's own settings into a live capture, called from
     // ApplySession with the graph lock held - the same lock Read() takes. Only
@@ -319,7 +359,12 @@ protected:
         : m_rate(rate), m_prime((size_t)PrimeFramesFor(rate)),
           m_ring((size_t)RingFramesFor(rate),
                  (size_t)MaxBacklogFor(rate),
-                 (size_t)TargetBacklogFor(rate)) {}
+                 (size_t)TargetBacklogFor(rate))
+    {
+        // A capture from a device or a process tap: a sound card's clock on
+        // the far side, so the small, self-correcting cushion.
+        m_ring.SetAdaptiveCushion(m_prime, (size_t)CushionMostFor(rate));
+    }
 
     // A network stream needs far more cushion than a sound card: it arrives in
     // bursts, over a link that stalls, from a clock nobody here controls.

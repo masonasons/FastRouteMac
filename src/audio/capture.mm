@@ -67,6 +67,16 @@ void Ring::Write(const float* src, size_t frames)
     m_framesIn.fetch_add(frames);
 }
 
+void Ring::SetAdaptiveCushion(size_t cushion, size_t most)
+{
+    std::lock_guard<std::mutex> g(m_lock);
+    if (most > m_maxBacklog) most = m_maxBacklog;
+    if (cushion > most) cushion = most;
+    m_cushion.store(cushion);
+    m_cushionMost = most;
+    m_target = cushion;
+}
+
 void Ring::PrimeSilence(size_t frames)
 {
     std::lock_guard<std::mutex> g(m_lock);
@@ -138,12 +148,32 @@ size_t Ring::Read(float* dst, size_t frames)
     {
         m_measIn += arrived;
         m_measOut += frames;
+        m_depthSum += (double)m_count;
+        ++m_depthReads;
         if (m_measOut >= (unsigned long long)m_target * 50)   // roughly a second
         {
             double measured = (double)m_measIn / (double)m_measOut;
             double prev = m_ratioEst.load();
             m_ratioEst.store(prev + 0.25 * (measured - prev));
+            const double perRead = m_depthReads ? (double)m_measOut / m_depthReads : 0.0;
             m_measIn = m_measOut = 0;
+
+            // Drift, as opposed to jitter: the average depth over the window,
+            // not any one read, sitting more than half the cushion away from
+            // where it belongs, three windows running. A cycle's worth of
+            // jitter averages out; two clocks pulling apart does not. Where it
+            // belongs is the cushion plus the read about to be taken out of it
+            // - the same point the correction holds it at (`want`, below) -
+            // because the depth is sampled with that read still in the ring.
+            if (m_cushion.load() && m_depthReads)
+            {
+                const double avg = m_depthSum / (double)m_depthReads;
+                const double off = avg - ((double)m_target + perRead);
+                m_offWindows = (off > (double)m_target * 0.5 || off < -(double)m_target * 0.5)
+                                   ? m_offWindows + 1 : 0;
+            }
+            m_depthSum = 0.0;
+            m_depthReads = 0;
         }
     }
 
@@ -159,6 +189,14 @@ size_t Ring::Read(float* dst, size_t frames)
     // is bit-for-bit passthrough, so an input running at our rate is left
     // completely alone.
     if (!m_engaged && m_glitches.load() > 4 && (est < 0.99 || est > 1.01))
+    {
+        m_engaged = true;
+        m_engagedFlag.store(true);
+    }
+    // Between two sound cards, a depth that has drifted is the proof: the
+    // clocks differ, and the correction - a quarter of one percent at most,
+    // far below hearing - holds the depth at the cushion from here on.
+    if (!m_engaged && m_cushion.load() && m_offWindows >= 3)
     {
         m_engaged = true;
         m_engagedFlag.store(true);
@@ -218,6 +256,35 @@ size_t Ring::Read(float* dst, size_t frames)
         m_count -= consumed;
     }
     m_frac = (starved || idle) ? 0.0 : pos - (double)consumed;
+
+    // Ran dry: that was a click, and the cushion was too small for this pair
+    // of devices. A step more, put in now as silence behind what remains, so
+    // the next read has the margin rather than running dry again - once,
+    // rather than for the rest of the session.
+    if (starved && m_cushionMost)
+    {
+        // By half again, or by what was missing if that is more. A device
+        // that is late once is late the same way again, and it drains the
+        // ring to within a few frames of empty each time - so growing by only
+        // the shortfall crept up over several clicks. Half again covers the
+        // next one; the cap keeps a misbehaving device from costing more
+        // than 30 ms however it behaves.
+        size_t c = m_cushion.load();
+        size_t step = c / 2 > 64 ? c / 2 : 64;
+        const size_t missing = frames - got;
+        if (missing > step) step = missing;
+        c = c + step < m_cushionMost ? c + step : m_cushionMost;
+        m_cushion.store(c);
+        m_target = c;
+        for (size_t i = m_count; i < c && m_count < m_maxBacklog; ++i)
+        {
+            float* d = &m_buf[m_write * kChannels];
+            for (int ch = 0; ch < kChannels; ++ch) d[ch] = 0.0f;
+            m_write = (m_write + 1) % m_frames;
+            ++m_count;
+        }
+        m_offWindows = 0;
+    }
     return got;
 }
 
@@ -537,10 +604,16 @@ bool DeviceRenderer::Start(const std::wstring& endpointId, int rate, SourceFn so
                                   (size_t)MaxBacklogFor(d.rate),
                                   (size_t)TargetBacklogFor(d.rate)));
             d.ringRate = d.rate;
+            // Fed by another device's clock: the small, self-correcting
+            // cushion a device capture has (Ring::SetAdaptiveCushion).
+            d.ring->SetAdaptiveCushion((size_t)PrimeFramesFor(d.rate),
+                                       (size_t)CushionMostFor(d.rate));
         }
         d.ring->Clear();
-        // A cushion to start from, so the first cycle is not a dropout.
-        d.ring->PrimeSilence((size_t)PrimeFramesFor(d.rate));
+        // A cushion to start from, so the first cycle is not a dropout - as
+        // large as it has grown to, if this ring has needed more.
+        const size_t cushion = d.ring->Cushion();
+        d.ring->PrimeSilence(cushion ? cushion : (size_t)PrimeFramesFor(d.rate));
         d.live.store(d.ring.get());
     }
 

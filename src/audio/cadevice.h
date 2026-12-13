@@ -71,6 +71,15 @@ int    ChannelCount(AudioObjectID dev, bool input);
 double NominalRate(AudioObjectID dev);
 bool   Alive(AudioObjectID dev);
 UInt32 BufferFrameSize(AudioObjectID dev);
+
+// Asks for a short I/O cycle on `dev` for this process: about 5 ms (256
+// frames at 48 kHz), within what the device allows. The Core Audio default is
+// usually 512 frames, nearly 11 ms, at every device a session passes through -
+// in, out, and again at the next output - which is latency nobody chose. The
+// setting is per process: other applications on the device keep their own,
+// and the device runs at the smallest any of them asked for. Not used for the
+// Audio Interface blocks, whose buffer size is the user's to set.
+void RequestLowLatency(AudioObjectID dev);
 // Frames between the IOProc and the converter at the device's edge, in that
 // direction: the safety offset, the device's own latency and its first
 // stream's. What a buffer frame size alone leaves out.
@@ -289,6 +298,10 @@ public:
     // otherwise be reading the microphone, and asking for the permission to.
     bool Start(const std::wstring& id, bool output, bool wantIn, bool wantOut,
                Client* client, std::wstring* err);
+    // Whether opening the device asks for a short I/O cycle (RequestLowLatency).
+    // On by default; the Audio Interface blocks turn it off, since their
+    // buffer size is a setting of their own. Set before Start.
+    void SetLowLatency(bool on) { m_lowLatency = on; }
     void Stop();
 
     // The device the IOProc is on now; kAudioObjectUnknown while it is away.
@@ -311,6 +324,7 @@ private:
     std::wstring m_id;
     bool m_output = true;
     bool m_wantIn = false, m_wantOut = true;
+    bool m_lowLatency = true;
     Client* m_client = nullptr;
     std::wstring m_name;            // for the log, kept from the last open
     std::atomic<double> m_openRate{ 0.0 };

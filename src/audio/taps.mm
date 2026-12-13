@@ -1,5 +1,6 @@
 #include "audio/audio.h"
 #include "audio/taps.h"
+#include "audio/cadevice.h"
 #include "util.h"
 
 #import <AppKit/AppKit.h>
@@ -1045,6 +1046,11 @@ private:
             return false;
         }
         m_agg = agg;
+
+        // A short cycle on the aggregate, for the same reason as every device
+        // FastRoute opens (ca::RequestLowLatency): its default is the clock
+        // device's, often 512 frames, and all of it is latency.
+        ca::RequestLowLatency(m_agg);
 
         if (!Layout(err)) return false;
 
