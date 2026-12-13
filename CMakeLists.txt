@@ -92,7 +92,7 @@ target_link_libraries(fastroute_core PUBLIC
     "-framework CoreAudio" "-framework AudioToolbox" "-framework AudioUnit"
     "-framework CoreAudioKit"
     "-framework CoreFoundation" "-framework Foundation" "-framework AppKit"
-    "-framework Carbon" "-framework ApplicationServices")
+    "-framework Carbon" "-framework SystemConfiguration" "-framework ApplicationServices")
 
 # ---------------------------------------------------------------------------
 # The application bundle.

@@ -1,6 +1,7 @@
 #include "platform.h"
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #include <mach/mach_time.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -199,15 +200,23 @@ bool ProcessAlive(unsigned long pid)
 
 std::wstring ComputerName()
 {
-    @autoreleasepool {
-        NSString* n = [[NSHost currentHost] localizedName];
-        if (!n.length) n = [[NSProcessInfo processInfo] hostName];
-        std::wstring w = FromNS(n);
-        // "Studio-Mac.local" reads better without the domain.
-        size_t dot = w.find(L".local");
-        if (dot != std::wstring::npos) w = w.substr(0, dot);
-        return w;
+    // The name set in System Settings > General > Sharing, which is what
+    // GetComputerNameW gives on Windows and what other machines show for this
+    // one. SCDynamicStore answers from memory; NSHost would do name lookups.
+    std::wstring w;
+    CFStringRef n = SCDynamicStoreCopyComputerName(nullptr, nullptr);
+    if (n)
+    {
+        w = FromNS((__bridge NSString*)n);
+        CFRelease(n);
     }
+    if (w.empty())
+    {
+        @autoreleasepool { w = FromNS([[NSProcessInfo processInfo] hostName]); }
+        size_t dot = w.find(L'.');
+        if (dot != std::wstring::npos) w = w.substr(0, dot);
+    }
+    return w;
 }
 
 std::wstring MacOSVersionText()
