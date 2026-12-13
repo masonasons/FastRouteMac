@@ -904,10 +904,10 @@ static bool LibraryGroupShut(const wchar_t* cat)
     Block b;
     InitBlockFrom(b, t);
 
-    // Below the selected block, the way a paste goes, so a block can be put
-    // where it belongs without moving it afterwards. With nothing selected it
-    // goes on the end.
-    const size_t at = PasteIndexFor(s->blocks.size(), [self selectedBlock], false);
+    // On the end, as on Windows: a pipeline is usually built top to bottom,
+    // and the end is where the next block of that build goes. Command-Up
+    // moves it from there; a paste is the way to put one somewhere else.
+    const size_t at = s->blocks.size();
     s->blocks.insert(s->blocks.begin() + (long)at, b);
     const size_t count = s->blocks.size();
     [self commit];
