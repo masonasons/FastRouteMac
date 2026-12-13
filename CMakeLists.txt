@@ -107,8 +107,13 @@ option(FASTROUTE_ALLOW_UNRESOLVED "Link with unresolved symbols (port in progres
 option(FASTROUTE_APP "Build the application bundle" ON)
 if (FASTROUTE_APP)
 add_executable(FastRoute MACOSX_BUNDLE ${FASTROUTE_UI_SOURCES}
-    resources/FastRoute.icns)
+    resources/FastRoute.icns "docs/Third-party notices.txt" LICENSE)
 set_source_files_properties(resources/FastRoute.icns PROPERTIES
+    MACOSX_PACKAGE_LOCATION Resources)
+# The licence and the third party notices go inside the bundle, where About's
+# Licence and Notices reads them: an application copied out of a zip on its
+# own still carries them.
+set_source_files_properties("docs/Third-party notices.txt" LICENSE PROPERTIES
     MACOSX_PACKAGE_LOCATION Resources)
 file(READ src/version.h _ver)
 string(REGEX MATCH "#define FASTROUTE_VERSION +\"([^\"]+)\"" _m "${_ver}")
@@ -122,7 +127,8 @@ set_target_properties(FastRoute PROPERTIES
     MACOSX_BUNDLE_ICON_FILE "FastRoute.icns")
 target_compile_options(FastRoute PRIVATE -fobjc-arc -Wall -Wno-unused-variable
     -Wno-unused-function)
-target_link_libraries(FastRoute PRIVATE fastroute_core)
+# UniformTypeIdentifiers: the Export and Import panels filter on UTType.
+target_link_libraries(FastRoute PRIVATE fastroute_core "-framework UniformTypeIdentifiers")
 if (FASTROUTE_ALLOW_UNRESOLVED)
     target_link_options(FastRoute PRIVATE -Wl,-undefined,dynamic_lookup)
 endif()
