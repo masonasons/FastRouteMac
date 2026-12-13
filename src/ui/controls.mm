@@ -845,14 +845,6 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [views addObject:spacer];
 
-    if (_hasApply)
-    {
-        NSButton* apply = [self makeButton:@"Apply" action:^{ [ws commit:YES]; }];
-        apply.keyEquivalent = @"a";
-        apply.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-        apply.toolTip = @"Apply without closing (Command-Shift-A)";
-        [views addObject:apply];
-    }
     if (_cancelTitle)
     {
         NSButton* cancel = [self makeButton:_cancelTitle action:^{ [ws cancel]; }];
@@ -1062,7 +1054,7 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 // ---------------------------------------------------------------------------
 
 // After an alert, the window it was about goes back in front - unless a modal
-// dialog is up and that window is not it: an error from Apply names the
+// dialog is up and that window is not it: an error about a sheet names the
 // session window, and raising that would put it over its own open dialog.
 static void RestoreOwner(NSWindow* owner)
 {
@@ -1098,7 +1090,6 @@ int AskQuestion(NSWindow* owner, NSString* title, NSString* message,
 
 void HotkeyTone(bool on) { PlayToneAsync(on ? 800 : 400, 50); }
 
-void ApplyBeep() { NSBeep(); }
 
 BOOL PickFolder(NSWindow* owner, NSString* title, std::wstring& path)
 {

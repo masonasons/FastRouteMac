@@ -118,13 +118,14 @@
 // A button not in a row of its own, for addRow:.
 - (NSButton*)makeButton:(NSString*)title action:(void (^)(void))action;
 
-// Buttons. OK and Cancel are always there; Apply when hasApply is set before
-// runModal. The title of OK can be changed ("Save", "Update").
-@property (nonatomic) BOOL hasApply;
+// Buttons, for a sheet or a modal window: the action and Cancel. Name the
+// action for what it does ("Create", "Set", "Save").
 @property (nonatomic, copy) NSString* okTitle;
 @property (nonatomic, copy) NSString* cancelTitle;   // nil hides Cancel
-// Reads the fields. `apply` is YES for Apply, NO for OK. Return NO to keep the
-// dialog open - a field that does not read, say, after saying why.
+// Reads the fields when the action button is pressed. `apply` is always NO
+// now that nothing has an Apply button; it is kept so callers need not change.
+// Return NO to keep the dialog open - a field that does not read, say, after
+// saying why.
 @property (nonatomic, copy) BOOL (^onCommit)(BOOL apply);
 @property (nonatomic, copy) void (^onCancel)(void);
 // The control that has focus when the dialog opens. The first control if nil.
@@ -196,8 +197,6 @@ int AskQuestion(NSWindow* owner, NSString* title, NSString* message,
                 NSArray<NSString*>* buttons);
 // The 800 Hz "done" and 400 Hz "not" tones every hotkey answers with.
 void HotkeyTone(bool on);
-// The short confirmation Apply gives.
-void ApplyBeep();
 // A folder picker. YES with `path` set when one was chosen.
 BOOL PickFolder(NSWindow* owner, NSString* title, std::wstring& path);
 // Says something through VoiceOver without moving focus - for the status line
