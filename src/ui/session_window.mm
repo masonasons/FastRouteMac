@@ -1070,8 +1070,14 @@ static bool LibraryGroupShut(const wchar_t* cat)
     [self selectBlock:i];
 }
 
-// The Delete key and Block > Remove Block. Edit > Delete arrives here too,
-// unless a text field has the focus and takes it first.
+// Block > Remove Block: always the block, wherever the focus is.
+- (IBAction)removeBlock:(id)sender
+{
+    [self delete:sender];
+}
+
+// The Delete key, and Edit > Delete unless a text field has the focus and
+// takes it first.
 - (IBAction)delete:(id)sender
 {
     Session* s = nullptr;
@@ -1413,13 +1419,20 @@ static bool LibraryGroupShut(const wchar_t* cat)
         return _library.selectedRow >= 0;
     if (a == @selector(editBlock:) || a == @selector(renameItem:) ||
         a == @selector(editBlockHotkey:) || a == @selector(delete:) ||
-        a == @selector(cut:) || a == @selector(copy:) ||
-        a == @selector(volumeUp:) || a == @selector(volumeDown:))
+        a == @selector(removeBlock:) || a == @selector(cut:) || a == @selector(copy:))
         return has;
+    // Command-Up/Down and Option-Up/Down mean the block only while the block
+    // list has the focus. Anywhere else they are what the focused control
+    // makes of them: in the status field they move the caret by paragraph and
+    // to the ends, which is how somebody reads it with VoiceOver - and a menu
+    // key equivalent is matched before the field could see them.
+    const bool inList = self.window.firstResponder == _blocks;
+    if (a == @selector(volumeUp:) || a == @selector(volumeDown:))
+        return has && inList;
     if (a == @selector(moveBlockUp:))
-        return has && i > 0;
+        return has && inList && i > 0;
     if (a == @selector(moveBlockDown:))
-        return has && (size_t)(i + 1) < s->blocks.size();
+        return has && inList && (size_t)(i + 1) < s->blocks.size();
     // Most blocks have no actions, so the item is there but dead rather than
     // appearing and disappearing as the selection moves.
     if (a == @selector(editActionHotkeys:))

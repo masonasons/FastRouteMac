@@ -12,6 +12,7 @@
 // ---------------------------------------------------------------------------
 #include "app.h"
 #include "controls.h"
+#include <algorithm>
 
 @class FRMainController;
 static FRMainController* g_main = nil;
@@ -816,13 +817,18 @@ static void SelectRow(NSTableView* t, NSInteger i)
     Session* s = g_store.ById(e->sessionId);
     NSString* q = [NSString stringWithFormat:@"Delete the event that runs %@ %@?",
                    s ? NS(s->name) : @"a deleted session", NS(ScheduleWhenText(*e))];
+    const int id = e->id;
     if (AskQuestion(_window, @"Delete Event", q, @[ @"Delete", @"Cancel" ]) != 0)
         return;
-    e = [self selectedEvent];
-    if (!e) return;
 
-    SchedulerForget(e->id);
-    g_store.events.erase(g_store.events.begin() + i);
+    // Found again by id: the scheduler runs while the question is up, and a
+    // single-use event that fired meanwhile has been removed, which moves
+    // every row after it.
+    auto it = std::find_if(g_store.events.begin(), g_store.events.end(),
+                           [id](const ScheduleEvent& x) { return x.id == id; });
+    if (it == g_store.events.end()) { [self refreshSchedule]; return; }
+    SchedulerForget(id);
+    g_store.events.erase(it);
     SaveStore(_window);
     [self refreshSchedule];
     SelectRow(_schedule, i);

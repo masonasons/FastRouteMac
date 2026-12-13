@@ -126,7 +126,7 @@ static void BuildMenuBar()
     Add(block, @"Block Hotkey...", @selector(editBlockHotkey:));
     Add(block, @"Action Hotkeys...", @selector(editActionHotkeys:));
     [block addItem:[NSMenuItem separatorItem]];
-    Add(block, @"Remove Block", @selector(delete:));
+    Add(block, @"Remove Block", @selector(removeBlock:));
 
     NSMenu* window = Submenu(bar, @"Window");
     Add(window, @"Minimize", @selector(performMiniaturize:), @"m");
@@ -220,7 +220,13 @@ static void BuildMenuBar()
         // come to the front rather than open behind whatever is there.
         if (IsHiddenToTray()) [NSApp activate];
         NSWindow* owner = IsHiddenToTray() ? nil : MainWindow();
-        if (!ConfirmExitWhileRunning(owner)) return NSTerminateCancel;
+        if (!ConfirmExitWhileRunning(owner))
+        {
+            // Changed their mind while hidden: back out of the way, rather than
+            // left the frontmost application with nothing on screen.
+            if (IsHiddenToTray()) [NSApp hide:nil];
+            return NSTerminateCancel;
+        }
     }
     g_quitAgreed = true;
 
@@ -233,7 +239,10 @@ static void BuildMenuBar()
     // Stopping every engine finalises every recording, so nothing being
     // written is left without its header.
     StopAllSessions();
-    SaveStore(nil);
+    // The document directly, not SaveStore: that re-registers every hotkey
+    // after saving, which is exactly what was just taken down.
+    std::wstring err;
+    if (!g_store.Save(&err)) LogError(err.empty() ? L"The settings could not be saved." : err);
     return NSTerminateNow;
 }
 

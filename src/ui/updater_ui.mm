@@ -157,7 +157,7 @@ void DownloadWithProgress(const UpdateInfo& info)
 
     // Escape as well as Return: once the modal loop is running, the button
     // exists and can be given the key a Cancel button answers to.
-    dispatch_async(dispatch_get_main_queue(), ^{
+    PostToMain(^{
         NSMutableArray<NSView*>* todo = [NSMutableArray arrayWithObject:d.window.contentView];
         while (todo.count)
         {
@@ -180,7 +180,7 @@ void DownloadWithProgress(const UpdateInfo& info)
                 NSString* text = NS(ProgressText(done, total));
                 const double pct = total > 0 ? (double)done * 100.0 / (double)total : 0.0;
                 const bool known = total > 0;
-                dispatch_async(dispatch_get_main_queue(), ^{
+                PostToMain(^{
                     if (known)
                     {
                         if (bar.indeterminate)
@@ -197,7 +197,7 @@ void DownloadWithProgress(const UpdateInfo& info)
         };
         std::wstring err;
         const bool ok = DownloadUpdate(url, progress, &err, expect);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        PostToMain(^{
             st->finished = true;
             st->ok = ok;
             st->err = err;
@@ -227,13 +227,26 @@ void DownloadWithProgress(const UpdateInfo& info)
 // --- one check, start to finish --------------------------------------------
 
 // On the main thread, with the answer.
-void Answered(const UpdateInfo& info, bool silent)
+// `asked` is whether somebody chose Check for Updates; `silent` is whether to
+// install without asking first, which is the setting. Two questions: a check
+// nobody asked for says nothing unless there is an update, whichever way the
+// setting is, and a check somebody asked for always answers.
+void Answered(const UpdateInfo& info, bool silent, bool asked)
 {
+    // A check nobody asked for does not put anything over a dialog that is
+    // open, nor quit underneath one: it is tried again on the next tick.
+    if (!asked && NSApp.modalWindow)
+    {
+        g_lastCheck = 0;
+        g_busy.store(false);
+        return;
+    }
+
     if (!info.error.empty())
     {
         // A failed check is not worth a box when nobody asked: a laptop that
         // was asleep, or a network that is not there yet, is the usual cause.
-        if (silent) LogError(L"Checking for an update failed: " + info.error);
+        if (!asked) LogError(L"Checking for an update failed: " + info.error);
         else        ErrorBox((__bridge WindowHandle)Owner(), info.error);
         g_busy.store(false);
         return;
@@ -241,7 +254,7 @@ void Answered(const UpdateInfo& info, bool silent)
 
     if (!info.available)
     {
-        if (!silent)
+        if (asked)
             ShowAlert(Owner(), NS(FormatW(L"FastRoute %s is the latest build.",
                                           RunningVersion().c_str())), NO);
         g_busy.store(false);
@@ -262,7 +275,7 @@ void Answered(const UpdateInfo& info, bool silent)
         std::thread([copy] {
             std::wstring err;
             const bool ok = DownloadUpdate(copy.zipUrl, nullptr, &err, copy.zipBytes);
-            dispatch_async(dispatch_get_main_queue(), ^{
+            PostToMain(^{
                 if (!ok)
                 {
                     LogError(FormatW(L"An update to %s could not be downloaded: %s",
@@ -296,21 +309,21 @@ void Answered(const UpdateInfo& info, bool silent)
     g_busy.store(false);
 }
 
-void Start(bool silent)
+void Start(bool silent, bool asked)
 {
     bool expected = false;
     if (!g_busy.compare_exchange_strong(expected, true))
     {
         // Somebody asked while a check of either kind was already running.
         // Saying nothing would look like the menu item did nothing.
-        if (!silent)
+        if (asked)
             ShowAlert(Owner(), @"FastRoute is already checking for an update.", NO);
         return;
     }
     g_lastCheck = GetTickCount64();
-    std::thread([silent] {
+    std::thread([silent, asked] {
         const UpdateInfo info = CheckForUpdates();
-        dispatch_async(dispatch_get_main_queue(), ^{ Answered(info, silent); });
+        PostToMain(^{ Answered(info, silent, asked); });
     }).detach();
 }
 
@@ -396,7 +409,8 @@ bool ApplyUpdate(bool mayAsk)
 // ---------------------------------------------------------------------------
 void ShowCheckForUpdates(bool silent)
 {
-    Start(silent);
+    // From the menu, somebody asked; `silent` false asks before installing.
+    Start(silent, !silent);
 }
 
 void CheckForUpdatesOnStartup()
@@ -404,7 +418,7 @@ void CheckForUpdatesOnStartup()
     // Startup covers the periodic settings too: somebody who asked for hourly
     // wants one when the program opens as well, not fifty-nine minutes later.
     if (g_store.settings.updateCheck == UC_NEVER) return;
-    Start(g_store.settings.updateSilent);
+    Start(g_store.settings.updateSilent, false);
 }
 
 void StartUpdateChecks()
@@ -421,7 +435,8 @@ void StartUpdateChecks()
         if (minutes <= 0) return;
         const unsigned long long now = GetTickCount64();
         if (now - g_lastCheck < (unsigned long long)minutes * 60ull * 1000ull) return;
-        Start(g_store.settings.updateSilent);
+        if (NSApp.modalWindow) return;          // next minute, once it has closed
+        Start(g_store.settings.updateSilent, false);
     }];
     g_timer.tolerance = 10.0;
     [[NSRunLoop mainRunLoop] addTimer:g_timer forMode:NSRunLoopCommonModes];

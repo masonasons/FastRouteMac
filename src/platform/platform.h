@@ -94,3 +94,13 @@ std::wstring WLower(const std::wstring& s);
 // "Ausgabe" sorts where a reader expects it to and not where its code points
 // fall. CompareStringW on Windows; CFStringCompare with the current locale here.
 int LocaleCompare(const std::wstring& a, const std::wstring& b);
+
+// Runs `fn` on the main thread, soon, without waiting for it - and, unlike
+// dispatch_async to the main queue, also while a modal dialog is up. The main
+// queue is only drained when the run loop is in its default mode; a modal
+// dialog runs it in the modal panel mode, so work posted to the queue waits
+// for the dialog to close - a progress bar that never moves, a scan result
+// that arrives after Settings has gone. This posts in the common modes, which
+// include the modal one. Safe from any thread.
+#include <functional>
+void PostToMain(std::function<void()> fn);

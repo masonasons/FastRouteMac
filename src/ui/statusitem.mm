@@ -161,6 +161,16 @@ void ShowFromTray()
     [NSApp activate];
     [to makeKeyAndOrderFront:nil];
     g_lastFocus = nil;
+
+    // Coming back from an accessory application, macOS often leaves the menu
+    // bar showing whichever application was in front before - so VoiceOver's
+    // VO-M finds someone else's menus - until FastRoute is activated afresh.
+    // Doing it once more after the policy change has settled is the remedy.
+    if (wasHidden)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            if (!g_hidden) [NSApp activate];
+        });
 }
 
 void ToggleTray()

@@ -210,7 +210,7 @@ extern bool g_quitAgreed;
 //              Volume Down           Opt-Down volumeDown:
 //              Block Hotkey...                editBlockHotkey:
 //              Action Hotkeys...              editActionHotkeys:
-//              Remove Block                   delete:
+//              Remove Block                   removeBlock:
 //   Window     Minimize, Zoom, Sessions (Cmd-0: showMainWindow:), window list
 //   Help       FastRoute Help                 showHelp:
 //              Error Log                      showErrorLog:
@@ -251,6 +251,7 @@ extern bool g_quitAgreed;
 - (IBAction)volumeDown:(id)sender;
 - (IBAction)editBlockHotkey:(id)sender;
 - (IBAction)editActionHotkeys:(id)sender;
+- (IBAction)removeBlock:(id)sender;
 - (IBAction)showMainWindow:(id)sender;
 - (IBAction)showHelp:(id)sender;
 - (IBAction)showErrorLog:(id)sender;

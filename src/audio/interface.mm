@@ -759,7 +759,7 @@ void AsioShowControlPanel(const std::wstring& device)
     // device's clock source, formats and aggregates live, and it is where any
     // other Mac application sends people.
     (void)device;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    PostToMain(^{
         NSURL* url = [NSURL fileURLWithPath:@"/System/Applications/Utilities/Audio MIDI Setup.app"];
         [[NSWorkspace sharedWorkspace]
             openApplicationAtURL:url

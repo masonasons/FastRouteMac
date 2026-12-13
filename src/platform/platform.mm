@@ -171,7 +171,7 @@ std::wstring BundlePath()
 void RevealInFinder(const std::wstring& path)
 {
     std::string p = Utf8(path);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    PostToMain(^{
         NSString* s = [NSString stringWithUTF8String:p.c_str()];
         BOOL isDir = NO;
         if ([[NSFileManager defaultManager] fileExistsAtPath:s isDirectory:&isDir] && isDir)
@@ -184,7 +184,7 @@ void RevealInFinder(const std::wstring& path)
 void OpenUrl(const std::wstring& url)
 {
     std::string u = Utf8(url);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    PostToMain(^{
         NSURL* n = [NSURL URLWithString:[NSString stringWithUTF8String:u.c_str()]];
         if (n) [[NSWorkspace sharedWorkspace] openURL:n];
     });
@@ -270,4 +270,15 @@ int LocaleCompare(const std::wstring& a, const std::wstring& b)
         NSComparisonResult r = [x localizedCaseInsensitiveCompare:y];
         return r == NSOrderedAscending ? -1 : (r == NSOrderedDescending ? 1 : 0);
     }
+}
+
+void PostToMain(std::function<void()> fn)
+{
+    CFRunLoopRef main = CFRunLoopGetMain();
+    auto* f = new std::function<void()>(std::move(fn));
+    CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, ^{
+        (*f)();
+        delete f;
+    });
+    CFRunLoopWakeUp(main);
 }

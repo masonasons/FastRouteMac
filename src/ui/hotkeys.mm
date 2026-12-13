@@ -296,6 +296,12 @@ void ClearItemHotkeys()
         if (b.ref) UnregisterEventHotKey(b.ref);
     g_bindings.clear();
     g_windowBindings.clear();
+    // A key held while its binding was replaced never sends its release to
+    // the new registration, so without this its id would stay "down" and the
+    // next press would be swallowed as a repeat - every other press of a
+    // session or block key, since firing one is what rebuilds the table.
+    // Ids are handed out afresh below anyway.
+    g_down.clear();
 }
 
 void RefreshItemHotkeys()
@@ -488,6 +494,17 @@ static OSStatus OnHotkey(EventHandlerCallRef, EventRef ev, void*)
     }
     // Held down: once, not a flicker.
     if (!g_down.insert(hid.id).second) return noErr;
+
+    // Nothing while a modal dialog is up. Hiding would take the dialog with
+    // it and leave the application stuck in a modal loop nobody can see; and
+    // a block switched on or off under its own open parameters dialog would
+    // be switched back when the dialog's copy was written out. The low tone
+    // says the key was heard and not acted on.
+    if (NSApp.modalWindow)
+    {
+        HotkeyTone(false);
+        return noErr;
+    }
 
     if (hid.id == kAppHotkeyId)
     {

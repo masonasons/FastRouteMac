@@ -632,7 +632,7 @@ private:
     static void Later(ClapInstance* self, void (^fn)(ClapInstance*))
     {
         std::shared_ptr<ClapInstance*> token = self->m_token;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        PostToMain(^{
             ClapInstance* me = *token;
             if (me && me->m_plugin) fn(me);
         });

@@ -153,6 +153,25 @@ std::wstring WS(NSString* s)
 
 @implementation FRTableView
 
+// A dialog's OK button has Return as its key equivalent, and key equivalents
+// are offered before keyDown: - so without this, Return on a row in a list
+// that does something with Return (Set Hotkey, in Action Hotkeys) would close
+// the dialog instead. Only while the list has the focus, and only for a list
+// that has something to do with Return.
+- (BOOL)performKeyEquivalent:(NSEvent*)e
+{
+    const NSEventModifierFlags mods = e.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+         NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if (self.window.firstResponder == self && mods == 0 &&
+        (e.keyCode == 36 || e.keyCode == 76) && _owner.onActivate && self.selectedRow >= 0)
+    {
+        _owner.onActivate(self.selectedRow);
+        return YES;
+    }
+    return [super performKeyEquivalent:e];
+}
+
 - (void)keyDown:(NSEvent*)e
 {
     BOOL handled = NO;
@@ -772,6 +791,9 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 
 - (void)addButtons
 {
+    // Weakly: the buttons' blocks are kept by the dialog, so a strong self here
+    // would keep every dialog ever opened alive, window and all.
+    __weak FRDialog* ws = self;
     NSMutableArray* views = [NSMutableArray array];
     NSView* spacer = [[NSView alloc] initWithFrame:NSZeroRect];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -779,7 +801,7 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 
     if (_hasApply)
     {
-        NSButton* apply = [self makeButton:@"Apply" action:^{ [self commit:YES]; }];
+        NSButton* apply = [self makeButton:@"Apply" action:^{ [ws commit:YES]; }];
         apply.keyEquivalent = @"a";
         apply.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         apply.toolTip = @"Apply without closing (Command-Shift-A)";
@@ -787,11 +809,11 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     }
     if (_cancelTitle)
     {
-        NSButton* cancel = [self makeButton:_cancelTitle action:^{ [self cancel]; }];
+        NSButton* cancel = [self makeButton:_cancelTitle action:^{ [ws cancel]; }];
         cancel.keyEquivalent = @"\033";
         [views addObject:cancel];
     }
-    _okButton = [self makeButton:_okTitle action:^{ [self commit:NO]; }];
+    _okButton = [self makeButton:_okTitle action:^{ [ws commit:NO]; }];
     _okButton.keyEquivalent = @"\r";
     [views addObject:_okButton];
 
@@ -822,6 +844,14 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     if (!_running) return;
     _running = NO;
     [NSApp stopModalWithCode:ok ? NSModalResponseOK : NSModalResponseCancel];
+    // stopModal only takes effect once the modal loop has an event to finish
+    // handling. Called from a button that is that event; called from a timer
+    // or a background result it is not, and the dialog would sit there until
+    // the next key press. An empty event makes it take effect now.
+    NSEvent* nudge = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint modifierFlags:0 timestamp:0
+                                    windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+    [NSApp postEvent:nudge atStart:NO];
 }
 
 - (BOOL)windowShouldClose:(NSWindow*)sender
@@ -850,7 +880,14 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
     _running = YES;
     NSModalResponse r = [NSApp runModalForWindow:_window];
     _running = NO;
+    // Closed, not just hidden, so it leaves the Window menu and cannot be
+    // brought back with its buttons still pointing at the caller's locals; and
+    // the blocks the dialog was keeping are let go, which is what lets the
+    // dialog itself go.
     [_window orderOut:nil];
+    _window.delegate = nil;
+    [_window close];
+    [_targets removeAllObjects];
     if (parent && parent.visible) [parent makeKeyAndOrderFront:nil];
     return r == NSModalResponseOK;
 }
@@ -860,6 +897,17 @@ static void LabelControl(NSView* control, NSString* text, NSView* titleView)
 // Helpers
 // ---------------------------------------------------------------------------
 
+// After an alert, the window it was about goes back in front - unless a modal
+// dialog is up and that window is not it: an error from Apply names the
+// session window, and raising that would put it over its own open dialog.
+static void RestoreOwner(NSWindow* owner)
+{
+    if (!owner || !owner.visible) return;
+    NSWindow* modal = NSApp.modalWindow;
+    if (modal && modal != owner) { [modal makeKeyAndOrderFront:nil]; return; }
+    [owner makeKeyAndOrderFront:nil];
+}
+
 void ShowAlert(NSWindow* owner, NSString* message, BOOL error)
 {
     NSAlert* a = [[NSAlert alloc] init];
@@ -868,7 +916,7 @@ void ShowAlert(NSWindow* owner, NSString* message, BOOL error)
     a.alertStyle = error ? NSAlertStyleCritical : NSAlertStyleInformational;
     [a addButtonWithTitle:@"OK"];
     [a runModal];
-    if (owner && owner.visible) [owner makeKeyAndOrderFront:nil];
+    RestoreOwner(owner);
 }
 
 int AskQuestion(NSWindow* owner, NSString* title, NSString* message,
@@ -880,7 +928,7 @@ int AskQuestion(NSWindow* owner, NSString* title, NSString* message,
     for (NSString* b in buttons) [a addButtonWithTitle:b];
     if (buttons.count > 1) a.buttons.lastObject.keyEquivalent = @"\033";
     const NSModalResponse r = [a runModal];
-    if (owner && owner.visible) [owner makeKeyAndOrderFront:nil];
+    RestoreOwner(owner);
     return (int)(r - NSAlertFirstButtonReturn);
 }
 
@@ -924,7 +972,7 @@ void Announce(NSString* text)
 static void OnMain(void (^block)(void))
 {
     if ([NSThread isMainThread]) block();
-    else dispatch_async(dispatch_get_main_queue(), block);
+    else PostToMain(block);
 }
 
 void ErrorBox(WindowHandle owner, const std::wstring& msg)
