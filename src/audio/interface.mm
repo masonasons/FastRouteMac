@@ -100,8 +100,48 @@ void StandbyOutput(InterfaceRenderer* r, size_t frames);
 bool RelayoutCapture(InterfaceCapture* c, AudioObjectID dev, std::wstring* why);
 bool RelayoutOutput(InterfaceRenderer* r, AudioObjectID dev, std::wstring* why);
 
+struct Hub;
+
+// Which hub has which physical device, by the UID it actually opened. Hubs
+// are kept by the UID their blocks were saved with, but a hub that found its
+// interface by name (plugged into another port) opens it under another UID -
+// one that a second hub, saved with exactly that UID, could open too. Two
+// IOProcs driving one interface, each setting its rate, is what the in-use
+// checks at Start exist to prevent, so the second is refused here instead.
+// A lock of its own, because Prepare runs both with g_lock held (on a
+// session's thread) and without it (on the watching thread).
+std::mutex g_claimLock;
+std::map<std::wstring, Hub*> g_claims;
+
+// True if `h` may have `uid`, which it then holds; false if another hub has
+// it. Any other device `h` held is let go.
+bool Claim(Hub* h, const std::wstring& uid)
+{
+    std::lock_guard<std::mutex> g(g_claimLock);
+    auto it = g_claims.find(uid);
+    if (it != g_claims.end() && it->second != h) return false;
+    for (auto i = g_claims.begin(); i != g_claims.end(); )
+        i = (i->second == h && i->first != uid) ? g_claims.erase(i) : std::next(i);
+    g_claims[uid] = h;
+    return true;
+}
+
+void Unclaim(Hub* h)
+{
+    std::lock_guard<std::mutex> g(g_claimLock);
+    for (auto i = g_claims.begin(); i != g_claims.end(); )
+        i = i->second == h ? g_claims.erase(i) : std::next(i);
+}
+
 struct Hub : public ca::DeviceStream::Client
 {
+    // The stream first, so no Prepare is running; then the claim.
+    ~Hub()
+    {
+        stream.Stop();
+        Unclaim(this);
+    }
+
     std::wstring uid;
     std::wstring name;          // as the blocks saved it, to find a moved device by
     int sessionRate = 0;
@@ -118,19 +158,15 @@ struct Hub : public ca::DeviceStream::Client
     ca::DeviceStream stream;
 
     // Watching thread (or the starting thread, for the first open), with no
-    // IOProc running. Raises `busy` like a cycle does, so that a member being
-    // detached is not let go while its layout is being read.
+    // IOProc running.
     bool Prepare(AudioObjectID dev, std::wstring* why) override
     {
-        busy.store(1);
-        const bool ok = PrepareMembers(dev, capture.load(), output.load(), why);
-        busy.store(0);
-        return ok;
-    }
-
-    bool PrepareMembers(AudioObjectID dev, InterfaceCapture* c, InterfaceRenderer* o,
-                        std::wstring* why)
-    {
+        if (!Claim(this, ca::UIDOf(dev)))
+        {
+            if (why) *why = FormatW(L"%s is already in use by another Audio Interface "
+                                    L"block in a running session.", ca::NameOf(dev).c_str());
+            return false;
+        }
         const int devRate = (int)std::lround(ca::NominalRate(dev));
         if (devRate != sessionRate)
         {
@@ -153,9 +189,17 @@ struct Hub : public ca::DeviceStream::Client
                 return false;
             }
         }
-        if (c && !RelayoutCapture(c, dev, why)) return false;
-        if (o && !RelayoutOutput(o, dev, why)) return false;
-        return true;
+        // `busy` is raised, as a cycle raises it, only while the members are
+        // read - so a member being detached is not let go while its layout is
+        // being read, and Quiesce, which a session's thread waits in holding
+        // g_lock, is never kept waiting through a rate change above.
+        busy.store(1);
+        InterfaceCapture* c = capture.load();
+        InterfaceRenderer* o = output.load();
+        const bool ok = (!c || RelayoutCapture(c, dev, why)) &&
+                        (!o || RelayoutOutput(o, dev, why));
+        busy.store(0);
+        return ok;
     }
 
     // The IOProc. Input first, so that an output on the same device clocking

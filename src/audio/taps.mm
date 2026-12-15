@@ -13,6 +13,7 @@
 #include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -823,6 +824,9 @@ public:
         const AudioObjectPropertyAddress restart = Addr(kAudioHardwarePropertyServiceRestarted);
         AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &restart, m_listenQueue,
                                             m_restartListener);
+        // Waking from sleep, heard the same way DeviceStream hears it.
+        m_gap.Reset(SteadyMs());
+        m_wakeToken = ca::OnWake([self] { self->m_woke.store(true); });
         std::wstring why;
         bool ok;
         @autoreleasepool { ok = Refresh(&why); }
@@ -844,6 +848,7 @@ public:
             std::lock_guard<std::mutex> g(m_waitLock);
             m_stop = true;
         }
+        if (m_wakeToken) { ca::CancelWake(m_wakeToken); m_wakeToken = 0; }
         m_wake.notify_all();
         if (m_thread.joinable()) m_thread.join();
         if (m_restartListener)
@@ -956,6 +961,13 @@ private:
                 (int)rate != m_srcRate)
                 stale = true;
             const uint64_t nowMs = NowMs();
+            // The Mac slept since the last scan - NSWorkspace said so, or the
+            // scans themselves show a gap it could only have slept through.
+            // Nothing is judged from that stretch: the watch starts again,
+            // with the shorter grace a device that was running is given.
+            const bool slept = m_gap.Slept(SteadyMs());
+            if (m_woke.exchange(false) || slept)
+                if (m_clockUID) m_stall.Arm(m_cycles.load(), nowMs, kTapWakeGraceMs);
             if (!stale && m_stall.Stalled(m_cycles.load(), nowMs))
             {
                 if (!m_stallSaid)
@@ -1018,11 +1030,22 @@ private:
             m_ring.PrimeSilence(c ? c : m_prime);
         }
         m_builtOnce = true;
-        m_stall.Arm(m_cycles.load(), NowMs(), kTapStallMs);
+        // Only an aggregate with a clock device is sure to call its IOProc
+        // whatever is playing. One built with none (there was no output
+        // device) may never call, and watching it would rebuild it forever;
+        // it is rebuilt with a clock as soon as there is one (the stale
+        // checks above).
+        if (m_clockUID) m_stall.Arm(m_cycles.load(), NowMs(), kTapStallMs);
+        else m_stall.Disarm();
         return true;
     }
 
-    static uint64_t NowMs()
+    // The scan thread's clock for the watchdog: one that stops while the Mac
+    // sleeps (CLOCK_UPTIME_RAW), so a night asleep is not a stalled tap. The
+    // same reasoning as DeviceStream's, in devices.mm.
+    static uint64_t NowMs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull; }
+    // One that counts through sleep, for noticing that it happened.
+    static uint64_t SteadyMs()
     {
         return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1420,6 +1443,10 @@ private:
 
     // The watchdog. Counted by the IOProc, read by the scan thread.
     static const uint64_t kTapStallMs = 4000;
+    static const uint64_t kTapWakeGraceMs = 2500;
+    recovery::SleepGap m_gap{ 3000 };
+    std::atomic<bool> m_woke{ false };
+    int m_wakeToken = 0;
     std::atomic<unsigned long long> m_cycles{ 0 };
     recovery::StallWatch m_stall;
     recovery::Backoff m_stallBackoff{ 1000, 30000 };

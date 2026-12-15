@@ -45,6 +45,17 @@ struct Choice
     int index = -1;         // into the list given, or -1
     Match how = Match::None;
     int candidates = 0;     // devices of the saved name that would do
+    int taken = 0;          // of those, already open here for another block's device
+};
+
+// A device this process has open now, and the UID the block that opened it
+// was saved with ("" for a block on the system default). Two blocks saved
+// with the same UID mean the same physical device; two with different UIDs
+// mean two different ones, even when the devices share a name.
+struct InUse
+{
+    std::wstring uid;
+    std::wstring savedUid;
 };
 
 // Which of `present` a block saved as (`savedUid`, `savedName`) means, in the
@@ -60,9 +71,18 @@ struct Choice
 // so a session comes up on the same one every time: the one whose UID shares
 // most of its beginning with the saved UID (the same maker and model, as a
 // rule, differing only in the location), and among equals the lowest UID.
+//
+// A device already open here for a block saved with a different UID is never
+// stood in: it is another unit that happens to share the name, and taking it
+// could mean playing into the microphone the session is recording from, or
+// two audio interface blocks driving one interface. Only a device open for a
+// block saved with the same UID (the same unit, used twice) can be shared,
+// and is then preferred to any other namesake.
+// When every namesake is taken there is no stand-in, and the block waits.
 Choice ChooseDevice(const std::wstring& savedUid, const std::wstring& savedName,
                     bool needIn, bool needOut, const std::vector<PresentDevice>& present,
-                    const std::wstring& defaultUid);
+                    const std::wstring& defaultUid,
+                    const std::vector<InUse>& inUse = std::vector<InUse>());
 
 // --- what a stream says about itself --------------------------------------------
 //
@@ -148,6 +168,32 @@ public:
 private:
     bool m_armed = false, m_flowing = false, m_fired = false;
     uint64_t m_last = 0, m_since = 0, m_grace = 0, m_flowSince = 0;
+};
+
+// Noticing that the Mac slept, from the watching thread's own ticks. A thread
+// that ticks every half second and finds several seconds gone since its last
+// tick was not running for them - the Mac was asleep, or the process stopped
+// - and nothing about a device can be judged from that stretch. It may tick
+// before NSWorkspace says the Mac woke, so it cannot wait to be told. Fed a
+// clock that keeps counting through sleep (steady_clock); the watchdog itself
+// runs on one that does not (see devices.mm), so this is the second guard.
+class SleepGap
+{
+public:
+    explicit SleepGap(uint64_t gapMs) : m_gap(gapMs) {}
+    void Reset(uint64_t nowMs) { m_last = nowMs; m_any = true; }
+    // True when this tick comes more than the gap after the last one.
+    bool Slept(uint64_t nowMs)
+    {
+        const bool slept = m_any && nowMs > m_last && nowMs - m_last > m_gap;
+        m_last = nowMs;
+        m_any = true;
+        return slept;
+    }
+
+private:
+    uint64_t m_gap, m_last = 0;
+    bool m_any = false;
 };
 
 // How long to wait before trying again something that did not work: doubling

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdio>
 #include <random>
+#include <mach/mach.h>
 
 using namespace recovery;
 
@@ -136,6 +137,74 @@ void TestChooseAmongSeveral()
         c = ChooseDevice(L"Something:else", L"Acme Headset", false, true, here, L"");
         CHECK_EQ_W(UidOf(here, c), L"BT:00-11-22");
     }
+}
+
+void TestChooseAvoidsInUse()
+{
+    // Two identical microphones. The session records from one (saved, and
+    // open, as unit A); the other block's unit B was lost and comes back in
+    // another port as B2. B2 is the stand-in, never A: taking A would be the
+    // other block's device, perhaps the microphone it is recording.
+    const std::vector<PresentDevice> here = {
+        Dev(L"USB:Acme:Mic:1000:A", L"Acme Mic", 1, 0),
+        Dev(L"USB:Acme:Mic:2000:B2", L"Acme Mic", 1, 0),
+    };
+    const std::vector<InUse> open = { { L"USB:Acme:Mic:1000:A", L"USB:Acme:Mic:1000:A" } };
+    Choice c = ChooseDevice(L"USB:Acme:Mic:1000:B", L"Acme Mic", true, false, here, L"", open);
+    CHECK(c.how == Match::ByName);
+    CHECK(c.candidates == 2);
+    CHECK(c.taken == 1);
+    CHECK_EQ_W(UidOf(here, c), L"USB:Acme:Mic:2000:B2");
+
+    // B not back at all: A alone matches the name, and it is somebody else's.
+    // No stand-in; the block waits.
+    const std::vector<PresentDevice> onlyA = { here[0] };
+    c = ChooseDevice(L"USB:Acme:Mic:1000:B", L"Acme Mic", true, false, onlyA, L"", open);
+    CHECK(c.how == Match::None);
+    CHECK(c.index < 0);
+    CHECK(c.taken == 1);
+
+    // Open on the default counts as another block's too ("" is not B).
+    c = ChooseDevice(L"USB:Acme:Mic:1000:B", L"Acme Mic", true, false, onlyA, L"",
+                     { { L"USB:Acme:Mic:1000:A", L"" } });
+    CHECK(c.how == Match::None);
+
+    // The same unit used by two blocks saved with the same UID - two sessions
+    // sharing a microphone that moved port - is shared: both mean it.
+    const std::vector<InUse> sameUnit = { { L"USB:Acme:Mic:2000:B2", L"USB:Acme:Mic:1000:B" } };
+    c = ChooseDevice(L"USB:Acme:Mic:1000:B", L"Acme Mic", true, false, here, L"", sameUnit);
+    CHECK(c.how == Match::ByName);
+    CHECK_EQ_W(UidOf(here, c), L"USB:Acme:Mic:2000:B2");
+
+    // Both namesakes taken: none.
+    c = ChooseDevice(L"USB:Acme:Mic:9", L"Acme Mic", true, false, here, L"",
+                     { { L"USB:Acme:Mic:1000:A", L"x" }, { L"USB:Acme:Mic:2000:B2", L"y" } });
+    CHECK(c.how == Match::None);
+    CHECK(c.taken == 2);
+
+    // Use never stops an exact UID: that is the block's own device.
+    c = ChooseDevice(L"USB:Acme:Mic:1000:A", L"Acme Mic", true, false, here, L"",
+                     { { L"USB:Acme:Mic:1000:A", L"other" } });
+    CHECK(c.how == Match::Exact);
+}
+
+void TestSleepGap()
+{
+    // Ticks every half second, then nothing for a night: the first tick
+    // after says so, once, and the ones after it are ordinary again.
+    SleepGap g(3000);
+    g.Reset(1000);
+    for (uint64_t t = 1500; t <= 10000; t += 500) CHECK(!g.Slept(t));
+    CHECK(g.Slept(10000 + 8ull * 3600 * 1000));
+    CHECK(!g.Slept(10000 + 8ull * 3600 * 1000 + 500));
+    // Exactly the gap is not a sleep; just past it is.
+    SleepGap e(3000);
+    e.Reset(0);
+    CHECK(!e.Slept(3000));
+    CHECK(e.Slept(6001));
+    // Never reset: the first tick only starts the measure.
+    SleepGap f(3000);
+    CHECK(!f.Slept(999999));
 }
 
 void TestHealthNamedDevice()
@@ -384,6 +453,17 @@ void TestFindByNameHere()
 
 size_t LogCount() { return ErrorLogEntries().size(); }
 
+// Context switches of the whole process so far. getrusage's counts are not
+// filled in on macOS; the task's event counters are.
+long ContextSwitches()
+{
+    task_events_info_data_t e{};
+    mach_msg_type_number_t n = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&e, &n) != KERN_SUCCESS)
+        return 0;
+    return (long)e.csw;
+}
+
 double SecondsSince(std::chrono::steady_clock::time_point t0)
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -457,6 +537,20 @@ void TestMissingInput()
     CHECK(LogCount() == before + 1);
     CHECK_EQ_W(c->StatusText(), L"No device called FastRoute Test Input That Is Not There "
                                 L"is connected; waiting for it.");
+
+    // Waiting is quiet. An input clocks nothing, so its watching thread
+    // sleeps until its next look rather than waking every few milliseconds;
+    // and a look for a device by name asks Core Audio about every device -
+    // a round trip to coreaudiod each, and a context switch - so it is made
+    // when the device list changes, and otherwise only every few seconds.
+    // Counted as the process's context switches over two seconds with
+    // nothing else running: one look at most is a hundred or so here, and
+    // looking twice a second, as it did, was four hundred.
+    const long c0 = ContextSwitches();
+    SleepMs(2000);
+    const long switches = ContextSwitches() - c0;
+    std::printf("waiting input: %ld context switches in two seconds\n", switches);
+    CHECK(switches < 200);
     c->Stop();
 }
 
@@ -521,6 +615,8 @@ void RunTests()
 {
     TestChooseDevice();
     TestChooseAmongSeveral();
+    TestChooseAvoidsInUse();
+    TestSleepGap();
     TestHealthNamedDevice();
     TestHealthAbsentAtStart();
     TestHealthDefault();

@@ -245,11 +245,30 @@ static void Say(std::wstring& why, const std::wstring& more)
     why += more;
 }
 
+// A control's watch on the device list (RefreshOnDeviceChange): what to run,
+// and the audio side's token for it, so that letting go of the one also stops
+// the other at once rather than on the next device change.
+@interface FRDeviceWatch : NSObject
+@property (nonatomic, copy) void (^block)(void);
+@property (nonatomic) int token;
+@end
+@implementation FRDeviceWatch
+@end
+
+static char kDeviceWatchKey;
+
 // Breaks the reference cycles a build's blocks make with its controls - a
-// slider whose format reads another slider, a list whose callbacks fill it -
-// once its rows are finished with: before a rebuild, and as the window closes.
+// slider whose format reads another slider, a list whose callbacks fill it, a
+// device list's refresh that fills its own popup - once its rows are finished
+// with: before a rebuild, and as the window closes.
 static void ReleaseBlocks(NSView* v)
 {
+    if (FRDeviceWatch* w = objc_getAssociatedObject(v, &kDeviceWatchKey))
+    {
+        UnwatchDevices(w.token);
+        w.block = nil;
+        objc_setAssociatedObject(v, &kDeviceWatchKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if ([v isKindOfClass:[FRSlider class]])
     {
         FRSlider* s = (FRSlider*)v;
@@ -894,32 +913,23 @@ static FRReadFields BuildApplication(FRBlockWindow* w, const Block& b)
 // Input / output device block
 // ---------------------------------------------------------------------------
 
-static char kDeviceWatchKey;
-
 // Runs `refresh` on the main thread whenever devices come or go or a default
-// changes, for as long as `owner` lives and is in a window. The audio side
-// calls from a queue of its own; PostToMain rather than the main queue, so a
-// refresh is not held up while a sheet or a menu is up. `refresh` is owned by
-// `owner` and held only weakly from the audio side, so a closed window takes
-// its watch with it; it should hold `owner` weakly too.
+// changes, until ReleaseBlocks lets go of `owner`'s rows (a rebuild, or the
+// window closing), which also stops the watch. The audio side calls from a
+// queue of its own; PostToMain rather than the main queue, so a refresh is
+// not held up while a sheet or a menu is up. The audio side holds the watch
+// only weakly and never touches `owner`; `refresh` should hold its controls
+// weakly where it can.
 static void RefreshOnDeviceChange(NSView* owner, void (^refresh)(void))
 {
-    FRBlockDialogAction* holder = [FRBlockDialogAction new];
+    FRDeviceWatch* holder = [FRDeviceWatch new];
     holder.block = refresh;
     objc_setAssociatedObject(owner, &kDeviceWatchKey, holder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak FRBlockDialogAction* wh = holder;
-    __weak NSView* wo = owner;
-    auto token = std::make_shared<int>(0);
-    *token = WatchDevices([wh, wo, token] {
-        PostToMain([wh, wo, token] {
-            FRBlockDialogAction* h = wh;
-            NSView* o = wo;
-            if (!h || !o || !o.window)
-            {
-                UnwatchDevices(*token);
-                return;
-            }
-            if (h.block) h.block();
+    __weak FRDeviceWatch* wh = holder;
+    holder.token = WatchDevices([wh] {
+        PostToMain([wh] {
+            FRDeviceWatch* h = wh;
+            if (h && h.block) h.block();
         });
     });
 }

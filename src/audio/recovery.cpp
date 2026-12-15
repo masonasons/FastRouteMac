@@ -21,7 +21,7 @@ static size_t CommonPrefix(const std::wstring& a, const std::wstring& b)
 
 Choice ChooseDevice(const std::wstring& savedUid, const std::wstring& savedName,
                     bool needIn, bool needOut, const std::vector<PresentDevice>& present,
-                    const std::wstring& defaultUid)
+                    const std::wstring& defaultUid, const std::vector<InUse>& inUse)
 {
     Choice c;
     if (savedUid.empty())
@@ -69,6 +69,31 @@ Choice ChooseDevice(const std::wstring& savedUid, const std::wstring& savedName,
             if (same) found.push_back(i);
         }
         if (found.empty()) continue;
+        c.candidates = (int)found.size();
+        // Another unit of the same name, open here for a different block's
+        // device, is not this block's device.
+        std::vector<size_t> free;
+        for (size_t i : found)
+        {
+            bool taken = false;
+            for (const InUse& u : inUse)
+                if (u.uid == present[i].uid && u.savedUid != savedUid) taken = true;
+            if (taken) ++c.taken;
+            else free.push_back(i);
+        }
+        if (free.empty()) return c;     // every namesake is somebody else's
+        // One already open here for a block saved with this same UID is the
+        // unit this block means - another session found it first - so it is
+        // taken over any other namesake, however alike their UIDs look.
+        std::vector<size_t> mine;
+        for (size_t i : free)
+            for (const InUse& u : inUse)
+                if (u.uid == present[i].uid && u.savedUid == savedUid)
+                {
+                    mine.push_back(i);
+                    break;
+                }
+        found.swap(mine.empty() ? free : mine);
         size_t best = found[0];
         for (size_t i : found)
         {
@@ -78,7 +103,6 @@ Choice ChooseDevice(const std::wstring& savedUid, const std::wstring& savedName,
         }
         c.index = (int)best;
         c.how = Match::ByName;
-        c.candidates = (int)found.size();
     }
     return c;
 }

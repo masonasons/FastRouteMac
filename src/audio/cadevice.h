@@ -80,6 +80,10 @@ AudioObjectID FindDevice(const std::wstring& uid, const std::wstring& name, bool
 // FastRoute, by UID or failing that by name; 0 when it has not been seen.
 // For a session whose clock device is absent when it starts.
 int  LastKnownRate(const std::wstring& uid, const std::wstring& name);
+// Says that `who` now has the device `uid` open for a block saved with
+// `savedUid`, or ("" for `uid`) that it has nothing open. FindDevice reads
+// this so a stand-in by name never takes another block's device.
+void NoteOpen(const void* who, const std::wstring& uid, const std::wstring& savedUid);
 void NoteRate(const std::wstring& uid, const std::wstring& name, int rate);
 
 // Calls `fn` when the Mac wakes from sleep, on the main thread, until
@@ -356,7 +360,7 @@ private:
     enum class Down { Lost, Reopen, Restart, Stall };
 
     bool OpenOn(AudioObjectID dev, std::wstring* err);
-    void Close();
+    bool Close(bool wait, bool stale);
     void Supervise();
     void Tick(bool check, bool system, bool restarted, bool woke);
     void GoDown(Down why, uint64_t nowMs);
@@ -392,6 +396,11 @@ private:
 
     // The watching thread's own; nothing else touches them once it runs.
     bool m_down = false, m_pendingLoss = false, m_fresh = false, m_everOpened = false;
+    // Closed while a cycle was still inside the client; waiting for it to
+    // leave before anything else happens (Close). `stale`: after a service
+    // restart, so the old ids are not to be touched.
+    bool m_draining = false, m_drainStale = false;
+    recovery::SleepGap m_gap{ 3000 };
     uint64_t m_nextTry = 0;
     recovery::StandbyPacer m_pacer;
     recovery::StallWatch m_stall;
