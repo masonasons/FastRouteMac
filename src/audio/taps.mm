@@ -780,10 +780,19 @@ public:
     using Targets = std::function<std::vector<unsigned long>()>;
 
     TapCapture(Mode mode, std::wstring endpointId, Targets targets,
-               std::wstring what, int rate)
+               std::wstring what, int rate, std::wstring deviceName = std::wstring())
         : CaptureSource(rate), m_mode(mode), m_endpointId(std::move(endpointId)),
+          m_deviceName(std::move(deviceName)),
           m_targets(std::move(targets)), m_what(std::move(what)) {}
     ~TapCapture() override { Stop(); }
+
+    // While a System Audio block's device is away, the session window says
+    // so; the tap itself has nothing else worth saying.
+    std::wstring StatusText() const override
+    {
+        std::lock_guard<std::mutex> g(m_statusLock);
+        return m_status;
+    }
 
     bool Start(std::wstring* err) override
     {
@@ -795,17 +804,25 @@ public:
             return false;
         }
 
-        if (m_mode == Mode::Exclude && OutputDeviceFor(m_endpointId) == kAudioObjectUnknown)
-        {
-            if (err) *err = m_endpointId.empty()
-                ? std::wstring(L"There is no output device to capture the system "
-                               L"audio of.")
-                : std::wstring(L"The output device this block captures is not "
-                               L"connected.");
-            return false;
-        }
-
+        // A System Audio block whose device is not connected starts anyway
+        // and waits for it, as every device block does: Refresh builds the
+        // tap when the device appears (and says so in the status line).
         m_stop = false;
+
+        // Core Audio's service restarting invalidates every object id there
+        // is, the tap's and the aggregate's included - and may hand the same
+        // numbers to other objects afterwards, so the old ones must not even
+        // be destroyed. The listener only raises a flag; the scan acts on it.
+        if (!m_listenQueue)
+            m_listenQueue = dispatch_queue_create("net.fastroute.tap-watch",
+                                                  DISPATCH_QUEUE_SERIAL);
+        TapCapture* self = this;
+        m_restartListener = ^(UInt32, const AudioObjectPropertyAddress*) {
+            self->m_serviceRestarted.store(true);    // seen at the next scan
+        };
+        const AudioObjectPropertyAddress restart = Addr(kAudioHardwarePropertyServiceRestarted);
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &restart, m_listenQueue,
+                                            m_restartListener);
         std::wstring why;
         bool ok;
         @autoreleasepool { ok = Refresh(&why); }
@@ -829,6 +846,16 @@ public:
         }
         m_wake.notify_all();
         if (m_thread.joinable()) m_thread.join();
+        if (m_restartListener)
+        {
+            const AudioObjectPropertyAddress restart =
+                Addr(kAudioHardwarePropertyServiceRestarted);
+            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &restart,
+                                                   m_listenQueue, m_restartListener);
+            m_restartListener = nullptr;
+            // One already running finishes before this goes on.
+            dispatch_sync(m_listenQueue, ^{});
+        }
         Teardown();
     }
 
@@ -866,19 +893,28 @@ private:
     // Start, then from the scan thread; never both at once.
     bool Refresh(std::wstring* err)
     {
+        // After a service restart the ids are not ours any more: let go of
+        // them without a word to Core Audio, and build afresh below.
+        if (m_serviceRestarted.exchange(false)) Forget();
+
         // The device first: an exclusive tap belongs to one device, and a block
         // on the default output follows the default when it changes.
         NSString* deviceUID = nil;
         if (m_mode == Mode::Exclude)
         {
-            const AudioObjectID dev = OutputDeviceFor(m_endpointId);
+            // By UID, or by the saved name when the UID has gone (a USB
+            // device in another port), or the default for an empty id.
+            const AudioObjectID dev = ca::FindDevice(m_endpointId, m_deviceName, true,
+                                                     false, true);
             deviceUID = DeviceUIDOf(dev);
             if (!deviceUID)
             {
                 // Unplugged. Nothing to capture until it comes back.
                 if (m_tap != kAudioObjectUnknown) Teardown();
+                NoteDevice(false);
                 return true;
             }
+            NoteDevice(true);
             if (m_tap != kAudioObjectUnknown && ![deviceUID isEqualToString:m_deviceUID])
                 Teardown();
         }
@@ -890,23 +926,59 @@ private:
         // application), the aggregate is built again - otherwise the block
         // goes silent, or plays at the wrong speed through a converter set up
         // for the old rate, until the process list happens to change.
+        //
+        // An aggregate that cannot be asked at all is stale too: that is what
+        // every object id looks like after Core Audio's service restarts, and
+        // what a clock device unplugged and plugged straight back in (a new
+        // id under the same UID) leaves behind. So is a clock device that has
+        // gone, and an inclusive tap built with no clock at all (there was no
+        // output device then) once there is one.
+        //
+        // And one whose IOProc has stopped being called - the Mac slept and
+        // it did not start again, or a driver hiccuped - is rebuilt, once a
+        // while has gone by without a cycle; less and less often if that
+        // does not help, and said once.
         if (m_tap != kAudioObjectUnknown && m_agg != kAudioObjectUnknown)
         {
             bool stale = false;
             if (m_mode == Mode::Include)
             {
                 NSString* now = DeviceUIDOf(DefaultOutputDevice());
-                if (now && m_clockUID && ![now isEqualToString:m_clockUID]) stale = true;
+                if (now ? !(m_clockUID && [now isEqualToString:m_clockUID]) : m_clockUID != nil)
+                    stale = true;
             }
+            if (m_clockUID && DeviceForUID(m_clockUID) == kAudioObjectUnknown) stale = true;
             UInt32 alive = 1;
-            if (GetValue(m_agg, kAudioDevicePropertyDeviceIsAlive, &alive) && !alive)
+            if (!GetValue(m_agg, kAudioDevicePropertyDeviceIsAlive, &alive) || !alive)
                 stale = true;
             Float64 rate = 0;
             if (GetValue(m_agg, kAudioDevicePropertyNominalSampleRate, &rate) && rate > 0 &&
                 (int)rate != m_srcRate)
                 stale = true;
+            const uint64_t nowMs = NowMs();
+            if (!stale && m_stall.Stalled(m_cycles.load(), nowMs))
+            {
+                if (!m_stallSaid)
+                {
+                    LogError(FormatW(L"The capture of %s stopped delivering audio. "
+                                     L"Rebuilding it.", m_what.c_str()));
+                    m_stallSaid = true;
+                }
+                m_rebuildAfter = nowMs + m_stallBackoff.Next();
+                stale = true;
+            }
+            else if (m_stall.FlowingFor(nowMs) > 10000)
+            {
+                if (m_stallSaid)
+                    LogError(FormatW(L"The capture of %s is running again.", m_what.c_str()));
+                m_stallSaid = false;
+                m_stallBackoff.Reset();
+            }
             if (stale) Teardown();
         }
+        // Rebuilt after a stall only when the backoff says so, so a tap that
+        // will not run is not rebuilt twice a second.
+        if (m_tap == kAudioObjectUnknown && NowMs() < m_rebuildAfter) return true;
 
         const std::vector<AudioObjectID> objs = ObjectsFor(m_targets());
 
@@ -936,7 +1008,52 @@ private:
             return false;
         }
         m_objs = objs;
+        // Built again after it went: the ring starts again at its cushion,
+        // rather than filling up from empty - which the ring would take for
+        // a device that cannot keep up, and grow its cushion for good.
+        if (m_builtOnce)
+        {
+            m_ring.Clear();
+            const size_t c = m_ring.Cushion();
+            m_ring.PrimeSilence(c ? c : m_prime);
+        }
+        m_builtOnce = true;
+        m_stall.Arm(m_cycles.load(), NowMs(), kTapStallMs);
         return true;
+    }
+
+    static uint64_t NowMs()
+    {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // A System Audio block's device, there or not: one line in the log when
+    // it goes and one when it comes back, and the status line meanwhile.
+    void NoteDevice(bool present)
+    {
+        const std::wstring name = m_endpointId.empty()
+            ? std::wstring(L"The default output device")
+            : (m_deviceName.empty() ? std::wstring(L"The output device this block captures")
+                                    : m_deviceName);
+        if (present == m_devicePresent) return;
+        m_devicePresent = present;
+        std::lock_guard<std::mutex> g(m_statusLock);
+        if (!present)
+        {
+            m_status = m_endpointId.empty()
+                ? std::wstring(L"There is no output device to capture; waiting for one.")
+                : FormatW(L"%s is not connected; waiting for it.", name.c_str());
+            LogError(FormatW(L"%s is not connected, so there is no system audio to capture "
+                             L"from it. The block is silent until it is.", name.c_str()));
+        }
+        else
+        {
+            m_status.clear();
+            if (m_deviceWasAway)
+                LogError(FormatW(L"%s is back; capturing its audio again.", name.c_str()));
+        }
+        m_deviceWasAway = !present;
     }
 
     // The Core Audio process objects for a list of pids, sorted, so that two
@@ -1165,6 +1282,17 @@ private:
         return true;
     }
 
+    // Teardown for ids that are no longer valid: the IOProc, the aggregate
+    // and the tap went with the service that made them, and nothing is to be
+    // stopped or destroyed under numbers that may now be somebody else's.
+    void Forget()
+    {
+        m_proc = nullptr;
+        m_agg = kAudioObjectUnknown;
+        m_tap = kAudioObjectUnknown;
+        Teardown();
+    }
+
     void Teardown()
     {
         if (m_agg != kAudioObjectUnknown)
@@ -1188,6 +1316,7 @@ private:
         if (m_res) { speex_resampler_destroy(m_res); m_res = nullptr; }
         m_objs.clear();
         m_deviceUID = nil;
+        m_stall.Disarm();
     }
 
     // -- the IO thread ----------------------------------------------------
@@ -1205,6 +1334,7 @@ private:
     // Layout, before the device was started.
     void OnInput(const AudioBufferList* in)
     {
+        m_cycles.fetch_add(1, std::memory_order_relaxed);
         if (!in || in->mNumberBuffers == 0) return;
         const UInt32 n = in->mNumberBuffers;
         const UInt32 first = m_firstBuf < n ? m_firstBuf : n - 1;
@@ -1274,6 +1404,7 @@ private:
 
     const Mode m_mode;
     const std::wstring m_endpointId;
+    const std::wstring m_deviceName;     // as the block saved it, to find a moved device by
     const Targets m_targets;
     const std::wstring m_what;
 
@@ -1286,6 +1417,22 @@ private:
     int m_srcRate = 0;                   // the rate m_res was set up for
     std::vector<AudioObjectID> m_objs;     // what the tap names now
     bool m_reported = false;
+
+    // The watchdog. Counted by the IOProc, read by the scan thread.
+    static const uint64_t kTapStallMs = 4000;
+    std::atomic<unsigned long long> m_cycles{ 0 };
+    recovery::StallWatch m_stall;
+    recovery::Backoff m_stallBackoff{ 1000, 30000 };
+    uint64_t m_rebuildAfter = 0;
+    bool m_stallSaid = false, m_builtOnce = false;
+    // A System Audio block's device, for the log and the status line.
+    bool m_devicePresent = true, m_deviceWasAway = false;
+    mutable std::mutex m_statusLock;
+    std::wstring m_status;
+    // Core Audio's service restarting, heard on a queue of our own.
+    std::atomic<bool> m_serviceRestarted{ false };
+    dispatch_queue_t m_listenQueue = nullptr;
+    AudioObjectPropertyListenerBlock m_restartListener = nullptr;
 
     // Set before the device starts, read only by the IO thread after.
     UInt32 m_firstBuf = 0;
@@ -1329,7 +1476,7 @@ std::unique_ptr<CaptureSource> MakeLoopbackCapture(const std::wstring& endpointI
 
 std::unique_ptr<CaptureSource> MakeSystemCapture(const std::wstring& endpointId,
                                                  const std::vector<std::wstring>& exclude,
-                                                 int rate)
+                                                 int rate, const std::wstring& deviceName)
 {
     // Unlike Windows this is one capture with or without exclusions: a tap can
     // be told "this device, without these processes" directly. The exclusion
@@ -1340,7 +1487,8 @@ std::unique_ptr<CaptureSource> MakeSystemCapture(const std::wstring& endpointId,
         return TapExcludePids(EnumProcessTree(), exclude, SelfPid());
     };
     return std::unique_ptr<CaptureSource>(new TapCapture(
-        TapCapture::Mode::Exclude, endpointId, targets, L"the system audio", rate));
+        TapCapture::Mode::Exclude, endpointId, targets, L"the system audio", rate,
+        deviceName));
 }
 
 std::unique_ptr<CaptureSource> MakeMultiAppCapture(const std::vector<std::wstring>& names,

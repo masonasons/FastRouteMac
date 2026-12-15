@@ -73,6 +73,17 @@ std::vector<AudioEndpoint> EnumEndpoints(bool render);
 unsigned int DeviceForEndpoint(const std::wstring& id, bool render);
 // The device's nominal sample rate and its channel count in that direction.
 bool QueryEndpointFormat(const std::wstring& id, bool render, int* rate, int* channels);
+// The rate a session clocked by this output should run at: the device's own,
+// found by its UID or, when that has gone, by the name the block saved; if it
+// is not connected, the rate it last ran at in this run of FastRoute; else 0.
+int ClockRateFor(const std::wstring& id, const std::wstring& name);
+
+// Calls `fn` whenever devices come or go, a default device changes, or Core
+// Audio restarts - on a private queue, so `fn` should hand itself to the
+// thread that wants it (PostToMain, for a window) and return. Until
+// UnwatchDevices, after which it is never called again.
+int  WatchDevices(std::function<void()> fn);
+void UnwatchDevices(int token);
 std::vector<AudioProcess>  EnumAudioProcesses();
 
 // The same, but only what is playing to one endpoint ("" == system default).
@@ -353,6 +364,10 @@ public:
     // What is actually being captured, when that is not a fixed part of the
     // block. Empty for every capture that simply is what it was set to.
     virtual std::wstring TargetName() const { return std::wstring(); }
+    // One line for the session window about the device behind the capture -
+    // not connected and waiting for it, back again - or empty. Called with
+    // the graph lock held.
+    virtual std::wstring StatusText() const { return std::wstring(); }
 
 protected:
     explicit CaptureSource(int rate)
@@ -394,7 +409,10 @@ protected:
 
 // Public so that platform capture implementations - an IOProc, a tap - can
 // derive from it. Their constructors take the session rate.
-std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId, int rate);
+// `deviceName` is the name the block saved, by which the device is found when
+// its UID has changed.
+std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId, int rate,
+                                                 const std::wstring& deviceName = std::wstring());
 // One process and everything below it (its process tree, and the helpers it
 // is responsible for), captured by a process tap.
 std::unique_ptr<CaptureSource> MakeProcessLoopback(unsigned long pid, int rate);
@@ -407,7 +425,8 @@ std::unique_ptr<CaptureSource> MakeLoopbackCapture(const std::wstring& endpointI
 // applications start and stop.
 std::unique_ptr<CaptureSource> MakeSystemCapture(const std::wstring& endpointId,
                                                  const std::vector<std::wstring>& exclude,
-                                                 int rate);
+                                                 int rate,
+                                                 const std::wstring& deviceName = std::wstring());
 // An Application block naming more than one program: one process loopback per
 // program, each taking that program and its children, summed. The set is
 // rescanned, so a program named here that is not running yet joins the mix
@@ -618,8 +637,11 @@ public:
     virtual unsigned PeriodFrames() const = 0;
     // Anything that is the block's business rather than the endpoint's -
     // which two channels of a sixteen channel interface, for instance. Called
-    // before Start. A device renderer has nothing of the sort.
+    // before Start. A device renderer takes the device's saved name from it.
     virtual void Configure(const Block& b) { (void)b; }
+    // One line for the session window about the device - not connected and
+    // waiting for it, back again - or empty. Called with the graph lock held.
+    virtual std::wstring StatusText() const { return std::wstring(); }
 };
 
 // A Core Audio output device. Master: the device's IOProc calls the source
@@ -638,6 +660,10 @@ public:
     void Write(const float* src, size_t frames) override;
     unsigned BufferFrames() const override;
     unsigned PeriodFrames() const override;
+    // The block's saved device name, by which the device is found when its
+    // UID has changed (a USB device in another port).
+    void Configure(const Block& b) override;
+    std::wstring StatusText() const override;
 
     struct Impl;
 private:
@@ -1086,6 +1112,7 @@ private:
     // silence: nothing in the block list writes to it.
     std::unique_ptr<DeviceRenderer> m_clock;
     int m_rate = kDefaultRate;           // taken from the master endpoint
+    std::wstring m_masterKey;            // KeyFor() of the block that set m_rate
     std::mutex m_graph;                  // guards m_nodes / m_master vs Render()
     std::vector<float> m_bus, m_tmp, m_out;
     std::vector<float> m_trk;            // one input's own audio, for its track

@@ -18,6 +18,7 @@
 // while it is away.
 // ---------------------------------------------------------------------------
 #include "audio.h"
+#include "recovery.h"
 
 #include <CoreAudio/CoreAudio.h>
 #include <dispatch/dispatch.h>
@@ -63,6 +64,28 @@ AudioObjectID DefaultDevice(bool output);
 AudioObjectID DeviceByUID(const std::wstring& uid);
 // A UID, or a device for an endpoint id ("" is the default in that direction).
 AudioObjectID Resolve(const std::wstring& id, bool output);
+
+// Every device there is now, private aggregates left out, as
+// recovery::ChooseDevice wants them.
+std::vector<recovery::PresentDevice> PresentDevices();
+// The device a block saved as (`uid`, `name`) means now, with channels in the
+// direction(s) it needs: by UID, or by name when the UID has gone (a USB
+// device in another port), or the system default for an empty UID. `how`
+// says which, and `foundUid` is the UID it was found under.
+// kAudioObjectUnknown when nothing present will do.
+AudioObjectID FindDevice(const std::wstring& uid, const std::wstring& name, bool output,
+                         bool needIn, bool needOut, recovery::Choice* how = nullptr,
+                         std::wstring* foundUid = nullptr);
+// The nominal rate a device was last seen running at in this run of
+// FastRoute, by UID or failing that by name; 0 when it has not been seen.
+// For a session whose clock device is absent when it starts.
+int  LastKnownRate(const std::wstring& uid, const std::wstring& name);
+void NoteRate(const std::wstring& uid, const std::wstring& name, int rate);
+
+// Calls `fn` when the Mac wakes from sleep, on the main thread, until
+// CancelWake. `fn` must be cheap: it is for setting a flag.
+int  OnWake(std::function<void()> fn);
+void CancelWake(int token);
 std::wstring UIDOf(AudioObjectID dev);
 std::wstring NameOf(AudioObjectID dev);
 // The taps area's private aggregates, which are plumbing and never a choice.
@@ -296,8 +319,17 @@ public:
     // The other half is switched off for this IOProc, which matters more than
     // it looks: an output on an interface that also has inputs would
     // otherwise be reading the microphone, and asking for the permission to.
+    //
+    // A device that is not there is not an error: the stream starts without
+    // it, says so once, and opens it when it appears (as an output that
+    // clocks the session, it keeps the clock going meanwhile). False only for
+    // a device that is there and will not open, with the reason in `err`.
     bool Start(const std::wstring& id, bool output, bool wantIn, bool wantOut,
                Client* client, std::wstring* err);
+    // The name the block saved with the UID, which is how the device is
+    // found when its UID has changed (a USB device in another port) and what
+    // the log calls it while it is away. Set before Start.
+    void SetSavedName(const std::wstring& name) { m_savedName = name; }
     // Whether opening the device asks for a short I/O cycle (RequestLowLatency).
     // On by default; the Audio Interface blocks turn it off, since their
     // buffer size is a setting of their own. Set before Start.
@@ -308,37 +340,77 @@ public:
     AudioObjectID Device() const { return m_dev.load(); }
     bool Open() const { return m_dev.load() != kAudioObjectUnknown; }
 
+    // True while Client::Prepare runs for a device opened for the first time
+    // or come back after going away, rather than one reopened because its
+    // own settings changed under it. The audio interface hub asks: a device
+    // that has just been plugged in again may be asked for the session's
+    // rate, as starting the session asked it; one somebody has reclocked in
+    // Audio MIDI Setup is not argued with.
+    bool Fresh() const { return m_fresh; }
+
+    // One line for the session window - waiting for the device, refusing,
+    // back - or empty when there is nothing to say. Any thread.
+    std::wstring StatusText() const;
+
 private:
+    enum class Down { Lost, Reopen, Restart, Stall };
+
     bool OpenOn(AudioObjectID dev, std::wstring* err);
     void Close();
     void Supervise();
-    void Poke(bool lost, bool reopen, bool system);
-    void DeviceChanged();
-    void SystemChanged();
+    void Tick(bool check, bool system, bool restarted, bool woke);
+    void GoDown(Down why, uint64_t nowMs);
+    void TryReopen(uint64_t nowMs);
+    void NoteChoice(const recovery::Choice& how, const std::wstring& uid);
+    void Listen(bool on);
+    void Poke(bool check, bool system, bool restarted, bool woke);
     void SwitchOff(AudioObjectID dev, bool input);
+    template <class F> void Health(F&& f);
     static OSStatus IOProc(AudioObjectID dev, const AudioTimeStamp* now,
                            const AudioBufferList* in, const AudioTimeStamp* inTime,
                            AudioBufferList* out, const AudioTimeStamp* outTime,
                            void* self);
 
     std::wstring m_id;
+    std::wstring m_savedName;
     bool m_output = true;
     bool m_wantIn = false, m_wantOut = true;
     bool m_lowLatency = true;
     Client* m_client = nullptr;
     std::wstring m_name;            // for the log, kept from the last open
-    std::atomic<double> m_openRate{ 0.0 };
+    std::wstring m_openUid;         // the UID it was opened under
+    double m_openRate = 0.0;
+    int m_openIns = 0, m_openOuts = 0;
 
     std::atomic<AudioObjectID> m_dev{ kAudioObjectUnknown };
     AudioDeviceIOProcID m_proc = nullptr;
     AudioObjectID m_procDev = kAudioObjectUnknown;
     std::atomic<bool> m_active{ false };
+    std::atomic<int> m_inCycle{ 0 };            // the IOProc is past its first check
+    std::atomic<unsigned long long> m_cycles{ 0 };
+    std::atomic<unsigned> m_overloads{ 0 };
+
+    // The watching thread's own; nothing else touches them once it runs.
+    bool m_down = false, m_pendingLoss = false, m_fresh = false, m_everOpened = false;
+    uint64_t m_nextTry = 0;
+    recovery::StandbyPacer m_pacer;
+    recovery::StallWatch m_stall;
+    recovery::Backoff m_stallBackoff{ 1000, 30000 };
+    recovery::Backoff m_refuseBackoff{ 500, 8000 };
+    recovery::RateLimit m_overloadLog{ 60000 };
+    unsigned m_overloadsSaid = 0;
+    std::wstring m_pickSaid;        // the stand-in by name last logged
+
+    mutable std::mutex m_statusLock;   // m_health, and nothing else
+    recovery::StreamHealth m_health;
 
     std::thread m_thread;
     std::mutex m_lock;              // the flags below, and nothing else
     std::condition_variable m_cv;
-    bool m_stop = false, m_lost = false, m_reopen = false, m_systemChanged = false;
+    bool m_stop = false, m_check = false, m_systemChanged = false;
+    bool m_restarted = false, m_woke = false;
     bool m_started = false;
+    int m_wakeToken = 0;
 
     dispatch_queue_t m_queue = nullptr;
     AudioObjectPropertyListenerBlock m_devListener = nullptr;

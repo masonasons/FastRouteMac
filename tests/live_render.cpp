@@ -169,6 +169,29 @@ void RunTests()
         CHECK(n.load() > 0);
     }
 
+    // 5. A device that is running steadily is left alone: well past the
+    // watchdog's grace, nothing has been restarted, logged or put in the
+    // status line, and the graph was pulled at the device's rate throughout.
+    {
+        DeviceRenderer r;
+        std::wstring err;
+        std::atomic<unsigned long long> n{ 0 };
+        auto src = [&](float* out, size_t frames) {
+            for (size_t i = 0; i < frames * kChannels; ++i) out[i] = 0.0f;
+            n += frames;
+        };
+        std::printf("Running for 6 s, past the watchdog's grace:\n");
+        CHECK(r.Start(id, rate, src, &err));
+        SleepMs(500);
+        const unsigned long long n0 = n.load();
+        SleepMs(6000);
+        const double perSec = (double)(n.load() - n0) / 6.0;
+        std::printf("  %.0f frames/s, status \"%s\"\n", perSec, Utf8(r.StatusText()).c_str());
+        CHECK_NEAR(perSec, rate, rate * 0.03);
+        CHECK(r.StatusText().empty());
+        r.Stop();
+    }
+
     const std::vector<LogEntry> log = ErrorLogEntries();
     for (const LogEntry& e : log) std::printf("log: %s\n", Utf8(e.text).c_str());
     CHECK(log.empty());

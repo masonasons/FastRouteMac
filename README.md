@@ -222,6 +222,62 @@ different clocks sits an 8 ms cushion, which grows by itself - once, up to
 crystals is corrected continuously so the cushion stays where it was put. The
 session window's status line shows the live figure.
 
+## When a device goes away
+
+Unplugging something a running session uses does not stop the session. The
+block that uses it goes silent, the error log says so once, and the session
+window has a line saying the device is not connected and the session is
+waiting for it. Plug it back in and it is opened again by itself, at whatever
+rate it now runs at, starting from a small cushion rather than from whatever
+was queued when it went - so it comes back with no extra delay. The log and
+the session window say it is back. Nothing is said for every attempt in
+between.
+
+* **The output that clocks the session** (the first output block) is the one
+  every other block keeps time by, so while it is away FastRoute keeps the
+  time itself: recorders go on recording, network sends go on sending and the
+  other outputs go on playing. When it comes back it is the clock again. If it
+  comes back at a different sample rate, it is converted rather than played
+  at the wrong speed, and the session carries on at the rate it started at.
+* **An Audio Interface Input and Output** on the same interface go and come
+  back together, since they are one device. These blocks never convert, so an
+  interface plugged back in is asked for the session's rate, as starting the
+  session asked it; one whose rate somebody changes in Audio MIDI Setup while
+  the session runs is left alone, and waits, saying why, until the rate is
+  put back.
+* **A block on System default** follows the default as it changes - including
+  when the default is unplugged and the Mac picks another - and only says
+  anything if there is no device left at all.
+* **A USB device in a different port** often has a different ID, because many
+  devices' IDs include where they are plugged in. When the ID a block was set
+  to is not there, the device is looked for by the name the block saved with
+  it, which a different port does not change. If two connected devices have
+  that name (two identical headsets), the same one is chosen every time, and
+  the log says which. The block itself is not changed: when the device is back
+  in its old port, the block uses it by its ID again.
+* **A device that is not there when a session starts** - a USB interface still
+  waking up at login, a headset not yet connected - does not stop the session
+  starting. The block waits for it, and the session window says that no
+  device of that name is connected. If the clock output is the one missing,
+  the session runs at the rate that device last ran at, or 48 kHz.
+* **Changes to a device that stays connected** - its sample rate set in Audio
+  MIDI Setup, an aggregate edited, a Bluetooth headset switching between music
+  and calls, which changes both its rate and its channels - reopen it with the
+  new settings, without a word.
+* **After sleep**, or when Core Audio itself restarts, every device is checked
+  and anything that is not running again is restarted. A device that stays
+  connected but stops being called - another application taking it for its
+  exclusive use, a driver hiccup - is noticed within a few seconds and
+  restarted, logged once, and then tried less and less often if that does not
+  help.
+* **Application and System Audio blocks** rebuild their capture by themselves
+  when the device they follow goes, comes back, changes rate or changes
+  default.
+
+A parameters window's device list follows the devices as they come and go.
+A device the block is set to that is not connected stays in the list, chosen,
+as "(not connected)", so nothing changes the block behind your back.
+
 ## Quitting
 
 Command-Q, closing the main window, or Quit on the menu bar item. Escape does

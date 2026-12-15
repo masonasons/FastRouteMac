@@ -2,10 +2,13 @@
 #include "cadevice.h"
 #include "util.h"
 
+#import <AppKit/AppKit.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 
 // ---------------------------------------------------------------------------
 // Core Audio devices
@@ -367,31 +370,240 @@ void PullResampler::Reset()
 }
 
 // ---------------------------------------------------------------------------
+// Finding a block's device, and what it was last seen doing
+// ---------------------------------------------------------------------------
+
+std::vector<recovery::PresentDevice> PresentDevices()
+{
+    std::vector<recovery::PresentDevice> out;
+    for (AudioObjectID dev : AllDevices())
+    {
+        recovery::PresentDevice d;
+        d.uid = UIDOf(dev);
+        if (d.uid.empty() || IsPrivateUID(d.uid)) continue;
+        d.name = NameOf(dev);
+        d.ins = ChannelCount(dev, true);
+        d.outs = ChannelCount(dev, false);
+        UInt32 hidden = 0;
+        Get(dev, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, &hidden);
+        d.hidden = hidden != 0;
+        out.push_back(d);
+    }
+    return out;
+}
+
+AudioObjectID FindDevice(const std::wstring& uid, const std::wstring& name, bool output,
+                         bool needIn, bool needOut, recovery::Choice* how,
+                         std::wstring* foundUid)
+{
+    recovery::Choice none;
+    if (how) *how = none;
+    if (foundUid) foundUid->clear();
+
+    // The cheap answers first: the default, or the UID straight off. Only a
+    // UID that has gone costs a walk of every device.
+    if (uid.empty())
+    {
+        const AudioObjectID dev = DefaultDevice(output);
+        if (dev == kAudioObjectUnknown || !Alive(dev)) return kAudioObjectUnknown;
+        if ((needIn && ChannelCount(dev, true) <= 0) || (needOut && ChannelCount(dev, false) <= 0))
+            return kAudioObjectUnknown;
+        if (how) { how->how = recovery::Match::Default; how->candidates = 1; how->index = 0; }
+        if (foundUid) *foundUid = UIDOf(dev);
+        return dev;
+    }
+    const AudioObjectID direct = DeviceByUID(uid);
+    if (direct != kAudioObjectUnknown && Alive(direct))
+    {
+        const bool fits = (!needIn || ChannelCount(direct, true) > 0) &&
+                          (!needOut || ChannelCount(direct, false) > 0);
+        if (how)
+        {
+            how->how = fits ? recovery::Match::Exact : recovery::Match::NoChannels;
+            how->candidates = 1;
+            how->index = 0;
+        }
+        if (foundUid) *foundUid = uid;
+        return fits ? direct : kAudioObjectUnknown;
+    }
+
+    const std::vector<recovery::PresentDevice> present = PresentDevices();
+    const recovery::Choice c = recovery::ChooseDevice(uid, name, needIn, needOut, present,
+                                                      std::wstring());
+    if (how) *how = c;
+    if (c.index < 0 || c.how != recovery::Match::ByName) return kAudioObjectUnknown;
+    const std::wstring& got = present[(size_t)c.index].uid;
+    if (foundUid) *foundUid = got;
+    const AudioObjectID dev = DeviceByUID(got);
+    return (dev != kAudioObjectUnknown && Alive(dev)) ? dev : kAudioObjectUnknown;
+}
+
+namespace {
+std::mutex g_rateLock;
+std::map<std::wstring, int> g_rateByUid, g_rateByName;
+}
+
+int LastKnownRate(const std::wstring& uid, const std::wstring& name)
+{
+    std::lock_guard<std::mutex> g(g_rateLock);
+    auto u = g_rateByUid.find(uid);
+    if (!uid.empty() && u != g_rateByUid.end()) return u->second;
+    auto n = g_rateByName.find(name);
+    if (!name.empty() && n != g_rateByName.end()) return n->second;
+    return 0;
+}
+
+void NoteRate(const std::wstring& uid, const std::wstring& name, int rate)
+{
+    if (rate < 4000) return;
+    std::lock_guard<std::mutex> g(g_rateLock);
+    if (!uid.empty()) g_rateByUid[uid] = rate;
+    if (!name.empty()) g_rateByName[name] = rate;
+}
+
+// ---------------------------------------------------------------------------
+// Sleep and wake
+//
+// A Mac that sleeps takes its audio devices with it, and they do not always
+// come back the way they went: a USB device re-enumerates, a Bluetooth headset
+// reconnects later or not at all, and now and then an IOProc that was running
+// simply is not called again. Each stream is told when the Mac wakes, and
+// checks that it really is running (DeviceStream::Tick).
+// ---------------------------------------------------------------------------
+
+namespace {
+std::mutex g_wakeLock;
+std::map<int, std::function<void()>> g_wake;
+int g_wakeNext = 1;
+}
+
+int OnWake(std::function<void()> fn)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Delivered on the main thread, where NSWorkspace posts it. All the
+        // callbacks do is raise a flag, under a lock that nothing holds for
+        // longer than that.
+        [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
+                    usingBlock:^(NSNotification*) {
+                        std::lock_guard<std::mutex> g(g_wakeLock);
+                        for (auto& kv : g_wake) kv.second();
+                    }];
+    });
+    std::lock_guard<std::mutex> g(g_wakeLock);
+    const int token = g_wakeNext++;
+    g_wake[token] = std::move(fn);
+    return token;
+}
+
+void CancelWake(int token)
+{
+    // Under the same lock the notification calls through, so once this has
+    // returned the callback is not running and never will again.
+    std::lock_guard<std::mutex> g(g_wakeLock);
+    g_wake.erase(token);
+}
+
+// ---------------------------------------------------------------------------
 // DeviceStream
 //
 // One IOProc, plus a thread that watches it. Core Audio says what has happened
 // to a device through property listeners, and those arrive on a dispatch queue
-// of our own; all they do is set a flag. The watching thread acts on it, off
-// the audio thread and off the listener's: closing an IOProc waits for the
-// cycle in flight, and that is not something to do anywhere time matters.
+// of our own; all they do is set a flag. The watching thread reads the
+// properties and acts, off the audio thread and off the listener's: closing an
+// IOProc waits for the cycle in flight, and that is not something to do
+// anywhere time matters.
 //
-// What it watches for:
+// What it watches for, and what it does:
 //
 //  * the device going away - unplugged, switched off, a Bluetooth headset
-//    walking out of range. That is logged, the IOProc is closed, and the
-//    device is looked for by its UID twice a second until it is back. A
-//    stream on the system default looks for whatever the default now is.
-//  * its nominal rate changing, because somebody changed it in Audio MIDI
-//    Setup. The client is prepared again, so the conversion at its edge
-//    follows.
-//  * the system default changing, for a stream that was opened on the
-//    default: it moves with it, as the Mac's own playback does.
+//    walking out of range. The IOProc is closed, and the device is looked for
+//    twice a second (and at once whenever the device list changes) by its
+//    UID, then by the name the block saved (a USB device plugged into another
+//    port comes back under a new UID). The loss is logged once, and the
+//    return once. A stream on the system default follows whatever the
+//    default now is, and only says anything if there is none.
+//  * the device not being there when the session starts. The same: the
+//    session runs, the block waits, and the log says so once.
+//  * its nominal rate or its channels changing - Audio MIDI Setup, an
+//    aggregate edited, a Bluetooth headset switching between its music and
+//    its call modes. The client is prepared again, so the conversion at its
+//    edge and the channels it reads follow.
+//  * the system default changing, for a stream opened on the default: it
+//    moves with it, as the Mac's own playback does.
+//  * Core Audio's own service restarting, which invalidates every device id
+//    there is. Everything is closed and found again from its UID.
+//  * the device staying present but no longer calling the IOProc - another
+//    application took it in hog mode, a driver hiccup, an IOProc that did not
+//    resume after the Mac slept. A watchdog notices no cycles for a while and
+//    restarts the IOProc, logging once, and then less and less often.
+//  * processor overloads, which are counted and reported at most once a
+//    minute.
 //
 // While the device is away an output that owns the session's clock would
 // leave the whole graph stopped - recorders, network sends and every other
 // output with it - so the watching thread stands in as the clock until the
-// device is back. See Client::Standby.
+// device is back (Client::Standby, paced by recovery::StandbyPacer). Only the
+// watching thread ever opens the IOProc or pulls the standby clock, and it
+// closes the one before it starts the other, so the graph is never pulled
+// from two places at once.
 // ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t NowMs()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint64_t NowUs()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Say(const std::wstring& line)
+{
+    if (!line.empty()) LogError(line);
+}
+
+// How long a running device may go without a cycle before it is restarted. A
+// Bluetooth device can take a second or two to start delivering, so this is
+// well beyond that; after a wake, devices are given less, because they were
+// running before and should simply be running again.
+const uint64_t kStallGraceMs = 4000;
+const uint64_t kWakeGraceMs = 2500;
+
+// How long a reopen waits after the change that asked for it, so that a
+// device in the middle of reconfiguring itself - which says so in several
+// notifications - is opened once, settled, rather than several times.
+const uint64_t kSettleMs = 150;
+// How long a device that has gone is given before the loss is announced.
+// Long enough for macOS to pick a new default, so that a block on the default
+// moves without a word; short enough that nobody is left wondering.
+const uint64_t kLossGraceMs = 300;
+const uint64_t kRetryMs = 500;
+
+}  // namespace
+
+template <class F>
+void DeviceStream::Health(F&& f)
+{
+    std::wstring line;
+    {
+        std::lock_guard<std::mutex> g(m_statusLock);
+        line = f(m_health);
+    }
+    Say(line);      // outside the lock: the log takes locks of its own
+}
+
+std::wstring DeviceStream::StatusText() const
+{
+    std::lock_guard<std::mutex> g(m_statusLock);
+    return m_health.Status(NowMs());
+}
 
 bool DeviceStream::Start(const std::wstring& id, bool output, bool wantIn, bool wantOut,
                          Client* client, std::wstring* err)
@@ -402,77 +614,131 @@ bool DeviceStream::Start(const std::wstring& id, bool output, bool wantIn, bool 
     m_wantIn = wantIn;
     m_wantOut = wantOut;
     m_client = client;
-    m_stop = m_lost = m_reopen = m_systemChanged = false;
+    m_stop = m_check = m_systemChanged = m_restarted = m_woke = false;
+    m_down = m_pendingLoss = false;
+    m_everOpened = false;
+    m_pickSaid.clear();
+    m_stallBackoff.Reset();
+    m_refuseBackoff.Reset();
+    m_overloads.store(0);
+    m_overloadsSaid = 0;
     if (!m_queue)
         m_queue = dispatch_queue_create("net.fastroute.device-watch", DISPATCH_QUEUE_SERIAL);
-
-    const AudioObjectID dev = Resolve(id, output);
-    const bool present = dev != kAudioObjectUnknown && Alive(dev) &&
-                         (!wantIn || ChannelCount(dev, true) > 0) &&
-                         (!wantOut || ChannelCount(dev, false) > 0);
-    if (!present)
     {
-        if (err)
-        {
-            const wchar_t* kind = output ? L"output" : L"input";
-            if (id.empty())
-                *err = FormatW(L"There is no default %s device to open.", kind);
-            else if (dev != kAudioObjectUnknown)
-                *err = FormatW(L"%s has no %s channels.", NameOf(dev).c_str(),
-                               wantOut ? L"output" : L"input");
-            else
-                *err = FormatW(L"The %s device this block uses is not connected. "
-                               L"Connect it, or pick another device in the block.", kind);
-        }
-        return false;
+        std::lock_guard<std::mutex> g(m_statusLock);
+        m_health = recovery::StreamHealth();
+        m_health.Describe(m_savedName.empty() || id.empty() ? std::wstring() : m_savedName,
+                          id.empty(), output);
     }
-    if (!OpenOn(dev, err)) return false;
+
+    recovery::Choice how;
+    std::wstring uid;
+    const AudioObjectID dev = FindDevice(id, m_savedName, output, wantIn, wantOut, &how, &uid);
+    const uint64_t now = NowMs();
+    if (dev != kAudioObjectUnknown)
+    {
+        // A device that is here and will not open is said at once, in the
+        // box that starting a session shows: that is a setting to change, not
+        // something to wait out.
+        m_fresh = true;
+        const bool ok = OpenOn(dev, err);
+        m_fresh = false;
+        if (!ok) return false;
+        m_everOpened = true;
+        NoteChoice(how, uid);
+        Health([&](recovery::StreamHealth& h) {
+            h.Describe(m_name, id.empty(), output);
+            return h.Opened(now);
+        });
+        m_stall.Arm(m_cycles.load(), now, kStallGraceMs);
+    }
+    else
+    {
+        // Not here. The session starts anyway and the block waits for it:
+        // a USB interface still waking up at login, or a headset not yet
+        // connected, should not stop everything else in the session.
+        m_down = true;
+        m_pacer.Start(NowUs(), m_client->StandbyRate());
+        m_nextTry = now + kRetryMs;
+        if (how.how == recovery::Match::NoChannels)
+        {
+            const std::wstring name = NameOf(DeviceByUID(id));
+            Health([&](recovery::StreamHealth& h) {
+                h.Describe(name, false, output);
+                return h.Refused(FormatW(L"%s has no %s channels at the moment; waiting "
+                                         L"for them.", name.c_str(),
+                                         wantOut ? L"output" : L"input"));
+            });
+        }
+        else
+            Health([](recovery::StreamHealth& h) { return h.AbsentAtStart(); });
+    }
 
     // Listened to for the life of the stream, not of one open: these are how
     // a device that has gone is noticed coming back.
     DeviceStream* self = this;
-    m_sysListener = ^(UInt32, const AudioObjectPropertyAddress*) { self->SystemChanged(); };
-    AudioObjectPropertyAddress sys[2] = {
-        { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
-          kAudioObjectPropertyElementMain },
-        { output ? kAudioHardwarePropertyDefaultOutputDevice
-                 : kAudioHardwarePropertyDefaultInputDevice,
-          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    m_sysListener = ^(UInt32 n, const AudioObjectPropertyAddress* a) {
+        bool restarted = false;
+        for (UInt32 i = 0; i < n; ++i)
+            if (a[i].mSelector == kAudioHardwarePropertyServiceRestarted) restarted = true;
+        self->Poke(false, true, restarted, false);
     };
-    for (const AudioObjectPropertyAddress& a : sys)
-        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, m_queue,
-                                            m_sysListener);
+    Listen(true);
+    m_wakeToken = OnWake([self] { self->Poke(false, false, false, true); });
 
     m_started = true;
     m_thread = std::thread([this] { Supervise(); });
     return true;
 }
 
+// The system object's listeners: the device list, the default in this
+// stream's direction, and the service restarting.
+void DeviceStream::Listen(bool on)
+{
+    if (!m_sysListener) return;
+    const AudioObjectPropertyAddress sys[3] = {
+        { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+          kAudioObjectPropertyElementMain },
+        { m_output ? kAudioHardwarePropertyDefaultOutputDevice
+                   : kAudioHardwarePropertyDefaultInputDevice,
+          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal,
+          kAudioObjectPropertyElementMain },
+    };
+    for (const AudioObjectPropertyAddress& a : sys)
+    {
+        if (on)
+            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, m_queue,
+                                                m_sysListener);
+        else
+            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &a, m_queue,
+                                                   m_sysListener);
+    }
+}
+
 void DeviceStream::Stop()
 {
     if (m_started)
     {
+        // Wake first: once this returns, nothing from outside can poke.
+        CancelWake(m_wakeToken);
+        m_wakeToken = 0;
         {
             std::lock_guard<std::mutex> g(m_lock);
             m_stop = true;
         }
         m_cv.notify_all();
         if (m_thread.joinable()) m_thread.join();
-
-        AudioObjectPropertyAddress sys[2] = {
-            { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
-              kAudioObjectPropertyElementMain },
-            { m_output ? kAudioHardwarePropertyDefaultOutputDevice
-                       : kAudioHardwarePropertyDefaultInputDevice,
-              kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
-        };
-        for (const AudioObjectPropertyAddress& a : sys)
-            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &a, m_queue,
-                                                   m_sysListener);
+        Listen(false);
         m_sysListener = nullptr;
         m_started = false;
     }
+    // Stops the IOProc, destroys it, takes the device's listeners off and
+    // drains the listener queue, in that order - so no IOProc and no listener
+    // can still be running once this returns.
     Close();
+    std::lock_guard<std::mutex> g(m_statusLock);
+    m_health = recovery::StreamHealth();
 }
 
 void DeviceStream::SwitchOff(AudioObjectID dev, bool input)
@@ -495,6 +761,22 @@ void DeviceStream::SwitchOff(AudioObjectID dev, bool input)
     AudioObjectSetPropertyData(dev, &a, 0, nullptr, size, u);
 }
 
+namespace {
+// What a device's own listener watches. The overload is only counted.
+const AudioObjectPropertyAddress kDeviceWatch[5] = {
+    { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
+      kAudioObjectPropertyElementMain },
+    { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
+      kAudioObjectPropertyElementMain },
+    { kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput,
+      kAudioObjectPropertyElementMain },
+    { kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput,
+      kAudioObjectPropertyElementMain },
+    { kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeGlobal,
+      kAudioObjectPropertyElementMain },
+};
+}  // namespace
+
 bool DeviceStream::OpenOn(AudioObjectID dev, std::wstring* err)
 {
     // Before Prepare, which reads the buffer size to size the client's
@@ -509,7 +791,11 @@ bool DeviceStream::OpenOn(AudioObjectID dev, std::wstring* err)
     }
 
     m_name = NameOf(dev);
-    m_openRate.store(NominalRate(dev));
+    m_openUid = UIDOf(dev);
+    m_openRate = NominalRate(dev);
+    m_openIns = ChannelCount(dev, true);
+    m_openOuts = ChannelCount(dev, false);
+    NoteRate(m_openUid, m_name, (int)std::lround(m_openRate));
 
     OSStatus st = AudioDeviceCreateIOProcID(dev, &DeviceStream::IOProc, this, &m_proc);
     if (st != noErr || !m_proc)
@@ -523,15 +809,20 @@ bool DeviceStream::OpenOn(AudioObjectID dev, std::wstring* err)
     if (!m_wantIn)  SwitchOff(dev, true);
     if (!m_wantOut) SwitchOff(dev, false);
 
+    // Listeners only raise a flag; the watching thread reads the device.
+    // Reading properties inside a listener is allowed, but anything slow
+    // there holds up every other listener on the queue.
     DeviceStream* self = this;
-    m_devListener = ^(UInt32, const AudioObjectPropertyAddress*) { self->DeviceChanged(); };
-    AudioObjectPropertyAddress watch[2] = {
-        { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
-          kAudioObjectPropertyElementMain },
-        { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
-          kAudioObjectPropertyElementMain },
+    m_devListener = ^(UInt32 n, const AudioObjectPropertyAddress* a) {
+        bool other = false;
+        for (UInt32 i = 0; i < n; ++i)
+        {
+            if (a[i].mSelector == kAudioDeviceProcessorOverload) self->m_overloads.fetch_add(1);
+            else other = true;
+        }
+        if (other) self->Poke(true, false, false, false);
     };
-    for (const AudioObjectPropertyAddress& a : watch)
+    for (const AudioObjectPropertyAddress& a : kDeviceWatch)
         AudioObjectAddPropertyListenerBlock(dev, &a, m_queue, m_devListener);
 
     m_dev.store(dev);
@@ -549,26 +840,24 @@ bool DeviceStream::OpenOn(AudioObjectID dev, std::wstring* err)
 
 void DeviceStream::Close()
 {
+    // The IOProc checks this on the way in and raises m_inCycle first, so
+    // once it is seen clear after this store, no cycle is inside the client
+    // and none will enter it. AudioDeviceStop waits for the cycle in flight
+    // on a live device anyway; this also covers a device that is dying,
+    // where the stop can fail and return at once with a cycle still running.
     m_active.store(false);
+    for (int i = 0; i < 500 && m_inCycle.load(); ++i) SleepMs(1);
     if (m_proc)
     {
-        // Called from outside the IO thread, AudioDeviceStop does not return
-        // until the cycle in flight has, so after this nothing the client
-        // owns is being touched by the audio thread. On a device that has
-        // already gone both calls fail, which is fine: there is no cycle.
+        // On a device that has already gone both calls fail, which is fine:
+        // there is no cycle.
         AudioDeviceStop(m_procDev, m_proc);
         AudioDeviceDestroyIOProcID(m_procDev, m_proc);
         m_proc = nullptr;
     }
     if (m_devListener)
     {
-        AudioObjectPropertyAddress watch[2] = {
-            { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
-              kAudioObjectPropertyElementMain },
-            { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
-              kAudioObjectPropertyElementMain },
-        };
-        for (const AudioObjectPropertyAddress& a : watch)
+        for (const AudioObjectPropertyAddress& a : kDeviceWatch)
             AudioObjectRemovePropertyListenerBlock(m_procDev, &a, m_queue, m_devListener);
         m_devListener = nullptr;
     }
@@ -579,124 +868,230 @@ void DeviceStream::Close()
     m_dev.store(kAudioObjectUnknown);
 }
 
-void DeviceStream::Poke(bool lost, bool reopen, bool system)
+void DeviceStream::Poke(bool check, bool system, bool restarted, bool woke)
 {
     {
         std::lock_guard<std::mutex> g(m_lock);
-        m_lost = m_lost || lost;
-        m_reopen = m_reopen || reopen;
+        m_check = m_check || check;
         m_systemChanged = m_systemChanged || system;
+        m_restarted = m_restarted || restarted;
+        m_woke = m_woke || woke;
     }
     m_cv.notify_all();
 }
 
-// Listener queue.
-void DeviceStream::DeviceChanged()
-{
-    const AudioObjectID dev = m_dev.load();
-    if (dev == kAudioObjectUnknown) return;
-    if (!Alive(dev)) { Poke(true, false, false); return; }
-    if (NominalRate(dev) != m_openRate.load()) Poke(false, true, false);
-}
-
-// Listener queue.
-void DeviceStream::SystemChanged()
-{
-    const AudioObjectID dev = m_dev.load();
-    if (dev == kAudioObjectUnknown) { Poke(false, false, true); return; }
-    // A device that has gone does not always say so itself before the list
-    // changes, so the list changing is checked too.
-    if (!Alive(dev)) { Poke(true, false, false); return; }
-    if (m_id.empty() && DefaultDevice(m_output) != dev) Poke(false, true, false);
-}
-
 void DeviceStream::Supervise()
 {
-    using Clock = std::chrono::steady_clock;
-    bool down = false, wasLost = false;
-    std::wstring lastWhy;
-    Clock::time_point lastTry = Clock::now(), lastTick = Clock::now();
-    double owed = 0.0;
-
     std::unique_lock<std::mutex> lk(m_lock);
     while (!m_stop)
     {
-        // Ten milliseconds while standing in for a clock, which is about the
-        // period a device would have had; otherwise a slow heartbeat, in case
-        // a device died without any listener hearing about it.
-        m_cv.wait_for(lk, down ? std::chrono::milliseconds(10)
-                               : std::chrono::milliseconds(1000));
+        // Every five milliseconds while standing in for a clock, which keeps
+        // what each pull hands the graph near a device's own cycle; otherwise
+        // twice a second, for the watchdog and in case a device died without
+        // any listener hearing of it.
+        m_cv.wait_for(lk, m_down ? std::chrono::milliseconds(5)
+                                 : std::chrono::milliseconds(500));
         if (m_stop) break;
-        bool lost = m_lost, reopen = m_reopen;
-        const bool system = m_systemChanged;
-        m_lost = m_reopen = m_systemChanged = false;
+        const bool check = m_check, system = m_systemChanged;
+        const bool restarted = m_restarted, woke = m_woke;
+        m_check = m_systemChanged = m_restarted = m_woke = false;
         lk.unlock();
-
-        const Clock::time_point now = Clock::now();
-        if (!down && !lost && !Alive(m_dev.load())) lost = true;
-
-        if (!down && (lost || reopen))
-        {
-            Close();
-            down = true;
-            lastTick = now;
-            owed = 0.0;
-            lastTry = now - std::chrono::seconds(1);     // look again at once
-            if (lost)
-            {
-                wasLost = true;
-                LogError(FormatW(L"%s was disconnected or stopped responding. Its "
-                                 L"block is silent until it comes back.",
-                                 m_name.c_str()));
-            }
-        }
-
-        if (down)
-        {
-            const int rate = m_client->StandbyRate();
-            if (rate > 0)
-            {
-                double secs = std::chrono::duration<double>(now - lastTick).count();
-                // Never more than half a second at once: a thread that was
-                // held up should not try to make up all of it in one go.
-                if (secs > 0.5) secs = 0.5;
-                owed += secs * rate;
-                size_t n = (size_t)owed;
-                owed -= (double)n;
-                while (n > 0)
-                {
-                    const size_t c = n < (size_t)kMaxRenderBlock ? n : (size_t)kMaxRenderBlock;
-                    m_client->Standby(c);
-                    n -= c;
-                }
-            }
-            lastTick = now;
-
-            if (system || now - lastTry >= std::chrono::milliseconds(500))
-            {
-                lastTry = now;
-                const AudioObjectID dev = Resolve(m_id, m_output);
-                std::wstring why;
-                const bool there = dev != kAudioObjectUnknown && Alive(dev) &&
-                                   (!m_wantIn || ChannelCount(dev, true) > 0) &&
-                                   (!m_wantOut || ChannelCount(dev, false) > 0);
-                if (there && OpenOn(dev, &why))
-                {
-                    down = false;
-                    if (wasLost) LogError(FormatW(L"%s is back.", m_name.c_str()));
-                    wasLost = false;
-                    lastWhy.clear();
-                }
-                else if (!why.empty() && why != lastWhy)
-                {
-                    // Once per reason, not twice a second.
-                    LogError(why);
-                    lastWhy = why;
-                }
-            }
-        }
+        Tick(check, system, restarted, woke);
         lk.lock();
     }
+}
+
+void DeviceStream::GoDown(Down why, uint64_t nowMs)
+{
+    Close();
+    m_down = true;
+    m_pacer.Start(NowUs(), m_client->StandbyRate());
+    m_stall.Disarm();
+    switch (why)
+    {
+    case Down::Lost:
+    case Down::Restart:
+        // Not announced yet: the first look decides. A device id gone stale
+        // under a service restart, or a default that macOS replaces at once,
+        // comes straight back without anybody needing to hear of it.
+        m_pendingLoss = true;
+        m_fresh = true;
+        m_nextTry = nowMs + (why == Down::Lost ? kLossGraceMs : kSettleMs);
+        break;
+    case Down::Reopen:
+        Health([](recovery::StreamHealth& h) { return h.Reopening(); });
+        m_fresh = false;
+        m_nextTry = nowMs + kSettleMs;
+        break;
+    case Down::Stall:
+        m_fresh = false;
+        m_nextTry = nowMs + m_stallBackoff.Next();
+        break;
+    }
+}
+
+void DeviceStream::NoteChoice(const recovery::Choice& how, const std::wstring& uid)
+{
+    // A stand-in by name is worth one line - it is not the device the block
+    // was saved with - and two of the same name are worth saying which.
+    if (how.how != recovery::Match::ByName || uid == m_pickSaid) return;
+    m_pickSaid = uid;
+    if (how.candidates > 1)
+        LogError(FormatW(L"The device this block was set to is not connected, and %d "
+                         L"connected devices are called %s. Using the one whose ID is %s.",
+                         how.candidates, m_savedName.c_str(), uid.c_str()));
+    else
+        LogError(FormatW(L"%s is connected under a different ID from the one this block "
+                         L"was set to - plugged into another port, most likely. Using it.",
+                         m_savedName.c_str()));
+}
+
+void DeviceStream::TryReopen(uint64_t nowMs)
+{
+    m_nextTry = nowMs + kRetryMs;
+    recovery::Choice how;
+    std::wstring uid;
+    const AudioObjectID dev = FindDevice(m_id, m_savedName, m_output, m_wantIn, m_wantOut,
+                                         &how, &uid);
+    if (dev == kAudioObjectUnknown)
+    {
+        if (how.how == recovery::Match::NoChannels)
+        {
+            const std::wstring name = NameOf(DeviceByUID(m_id));
+            Health([&](recovery::StreamHealth& h) {
+                return h.Refused(FormatW(L"%s has no %s channels at the moment; waiting "
+                                         L"for them.", name.c_str(),
+                                         m_wantOut ? L"output" : L"input"));
+            });
+        }
+        else
+        {
+            // Gone, and staying gone: now it is said. A stream that was
+            // only being reopened and finds nothing has lost it too.
+            Health([](recovery::StreamHealth& h) { return h.Lost(); });
+        }
+        m_pendingLoss = false;
+        m_fresh = true;     // whatever comes back next has come back
+        return;
+    }
+
+    std::wstring why;
+    if (OpenOn(dev, &why))
+    {
+        m_down = false;
+        m_pendingLoss = false;
+        m_fresh = false;
+        m_everOpened = true;
+        m_refuseBackoff.Reset();
+        NoteChoice(how, uid);
+        Health([&](recovery::StreamHealth& h) {
+            h.Describe(m_name, m_id.empty(), m_output);
+            return h.Opened(nowMs);
+        });
+        m_stall.Arm(m_cycles.load(), nowMs, kStallGraceMs);
+        return;
+    }
+    // Here, and will not open. Said once per reason, and tried again less and
+    // less often: what will not open now seldom opens half a second later.
+    m_pendingLoss = false;
+    m_nextTry = nowMs + m_refuseBackoff.Next();
+    const std::wstring name = NameOf(dev);
+    Health([&](recovery::StreamHealth& h) {
+        h.Describe(name, m_id.empty(), m_output);
+        return h.Refused(why.empty() ? FormatW(L"%s could not be opened.", name.c_str()) : why);
+    });
+}
+
+void DeviceStream::Tick(bool check, bool system, bool restarted, bool woke)
+{
+    const uint64_t now = NowMs();
+
+    if (restarted)
+    {
+        // Every device id there was is now meaningless. The listeners on the
+        // system object are put back as well: the system object is the one
+        // id that survives, but nothing promises its listeners do, and
+        // adding them again costs nothing.
+        Listen(false);
+        Listen(true);
+        if (!m_down) GoDown(Down::Restart, now);
+        else m_nextTry = now + kSettleMs;
+    }
+
+    if (!m_down)
+    {
+        const AudioObjectID dev = m_dev.load();
+        if (!Alive(dev))
+            GoDown(Down::Lost, now);
+        else if (check || system || woke)
+        {
+            // Something about the device or the system changed. Whether it
+            // matters to this stream is decided here rather than in the
+            // listener: a new rate or new channels mean the client has to be
+            // prepared again; a new default moves a stream on the default; and
+            // a stream standing in by name moves back to the device it was
+            // saved with when that comes back.
+            bool reopen = NominalRate(dev) != m_openRate ||
+                          ChannelCount(dev, true) != m_openIns ||
+                          ChannelCount(dev, false) != m_openOuts;
+            if (m_id.empty() && DefaultDevice(m_output) != dev) reopen = true;
+            if (!m_id.empty() && m_openUid != m_id)
+            {
+                const AudioObjectID saved = DeviceByUID(m_id);
+                if (saved != kAudioObjectUnknown && saved != dev && Alive(saved)) reopen = true;
+            }
+            if (reopen) GoDown(Down::Reopen, now);
+        }
+    }
+
+    if (!m_down)
+    {
+        if (woke) m_stall.Arm(m_cycles.load(), now, kWakeGraceMs);
+        if (m_stall.Stalled(m_cycles.load(), now))
+        {
+            // Present, started, and not being called. Somebody holding the
+            // device in hog mode is the one cause worth naming, because it is
+            // the one somebody can do something about.
+            std::wstring detail;
+            pid_t hog = -1;
+            if (Get(m_dev.load(), kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal,
+                    &hog) && hog != -1 && hog != getpid())
+                detail = L" (another application has it in exclusive use)";
+            Health([&](recovery::StreamHealth& h) { return h.Stalled(detail); });
+            GoDown(Down::Stall, now);
+        }
+        else if (m_stall.Flowing())
+        {
+            Health([](recovery::StreamHealth& h) { return h.Flowing(); });
+            // Running steadily again: the next stall starts the backoff over.
+            if (m_stall.FlowingFor(now) > 10000) m_stallBackoff.Reset();
+        }
+
+        const unsigned over = m_overloads.load();
+        if (over != m_overloadsSaid && m_overloadLog.Allow(now))
+        {
+            LogError(FormatW(L"%s reported %u processing overload%s: the audio thread did "
+                             L"not finish in time, which is heard as a click. A larger "
+                             L"buffer, or fewer effects, would help.", m_name.c_str(),
+                             over - m_overloadsSaid, over - m_overloadsSaid == 1 ? L"" : L"s"));
+            m_overloadsSaid = over;
+        }
+        return;
+    }
+
+    // Down. Stand in for the clock, if this stream is one.
+    size_t n = m_pacer.Due(NowUs());
+    while (n > 0)
+    {
+        const size_t c = n < (size_t)kMaxRenderBlock ? n : (size_t)kMaxRenderBlock;
+        m_client->Standby(c);
+        n -= c;
+    }
+
+    // A change in the device list is worth a look at once (after letting a
+    // device that has just appeared settle); otherwise at the next try.
+    if (system && m_nextTry > now + kSettleMs && !m_pendingLoss) m_nextTry = now + kSettleMs;
+    if (now >= m_nextTry) TryReopen(now);
 }
 
 OSStatus DeviceStream::IOProc(AudioObjectID, const AudioTimeStamp*,
@@ -704,9 +1099,16 @@ OSStatus DeviceStream::IOProc(AudioObjectID, const AudioTimeStamp*,
                               AudioBufferList* out, const AudioTimeStamp*, void* self)
 {
     DeviceStream* s = static_cast<DeviceStream*>(self);
-    if (!s->m_active.load(std::memory_order_acquire)) return noErr;
-    const UInt32 frames = CycleFrames(in, out);
-    if (frames) s->m_client->Cycle(in, out, frames);
+    // Raised before m_active is read, so Close, which clears m_active and
+    // then waits for this to fall, can never miss a cycle on its way in.
+    s->m_inCycle.store(1);
+    if (s->m_active.load())
+    {
+        s->m_cycles.fetch_add(1, std::memory_order_relaxed);
+        const UInt32 frames = CycleFrames(in, out);
+        if (frames) s->m_client->Cycle(in, out, frames);
+    }
+    s->m_inCycle.store(0);
     return noErr;
 }
 
@@ -759,6 +1161,65 @@ bool QueryEndpointFormat(const std::wstring& id, bool render, int* rate, int* ch
     if (rate) *rate = (int)std::lround(r);
     if (channels) *channels = ca::ChannelCount(dev, !render);
     return true;
+}
+
+namespace {
+std::mutex g_watchLock;
+std::map<int, std::function<void()>> g_watchers;
+int g_watchNext = 1;
+}
+
+int WatchDevices(std::function<void()> fn)
+{
+    // One listener for the process, put on the first time anybody asks and
+    // left on: it costs nothing while nobody is watching, and a listener
+    // taken off and put back as windows come and go is a listener that can
+    // miss the change it was put back for.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_t q = dispatch_queue_create("net.fastroute.device-list",
+                                                   DISPATCH_QUEUE_SERIAL);
+        AudioObjectPropertyListenerBlock b = ^(UInt32, const AudioObjectPropertyAddress*) {
+            // Under the lock, so UnwatchDevices returning means the watcher
+            // is not being called. Each one only posts itself elsewhere.
+            std::lock_guard<std::mutex> g(g_watchLock);
+            for (auto& kv : g_watchers) kv.second();
+        };
+        const AudioObjectPropertySelector sels[4] = {
+            kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyServiceRestarted };
+        for (AudioObjectPropertySelector s : sels)
+        {
+            AudioObjectPropertyAddress a = { s, kAudioObjectPropertyScopeGlobal,
+                                             kAudioObjectPropertyElementMain };
+            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, q, b);
+        }
+    });
+    std::lock_guard<std::mutex> g(g_watchLock);
+    const int token = g_watchNext++;
+    g_watchers[token] = std::move(fn);
+    return token;
+}
+
+void UnwatchDevices(int token)
+{
+    std::lock_guard<std::mutex> g(g_watchLock);
+    g_watchers.erase(token);
+}
+
+int ClockRateFor(const std::wstring& id, const std::wstring& name)
+{
+    const AudioObjectID dev = ca::FindDevice(id, name, true, false, true);
+    if (dev != kAudioObjectUnknown)
+    {
+        const int r = (int)std::lround(ca::NominalRate(dev));
+        if (r >= 4000) return r;
+    }
+    // Not here. What it ran at the last time this FastRoute saw it is the
+    // best guess at what it will come back at, so the conversion at its edge
+    // has nothing to do when it does.
+    if (!id.empty()) return ca::LastKnownRate(id, name);
+    return 0;
 }
 
 std::wstring DefaultEndpointId(bool render)

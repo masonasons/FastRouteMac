@@ -88,10 +88,22 @@ void StandbyOutput(InterfaceRenderer* r, size_t frames);
 
 // ---------------------------------------------------------------------------
 // What the two ends of one device share
+//
+// The hub's stream is a DeviceStream like any other, so an interface that is
+// unplugged, replugged, moved to another USB port, reclocked or restarted is
+// handled exactly as a device block's device is - and because both ends are
+// views of the one stream, they go and come back together. The layout of
+// each end (which buffers its two channels are in) is read again on every
+// open, in Prepare, since a device that comes back is not promised to come
+// back the same shape.
 // ---------------------------------------------------------------------------
+bool RelayoutCapture(InterfaceCapture* c, AudioObjectID dev, std::wstring* why);
+bool RelayoutOutput(InterfaceRenderer* r, AudioObjectID dev, std::wstring* why);
+
 struct Hub : public ca::DeviceStream::Client
 {
     std::wstring uid;
+    std::wstring name;          // as the blocks saved it, to find a moved device by
     int sessionRate = 0;
 
     // Who is attached. Read by the IOProc without a lock; changed by Attach
@@ -105,22 +117,44 @@ struct Hub : public ca::DeviceStream::Client
     bool running = false, openIn = false, openOut = false;
     ca::DeviceStream stream;
 
+    // Watching thread (or the starting thread, for the first open), with no
+    // IOProc running. Raises `busy` like a cycle does, so that a member being
+    // detached is not let go while its layout is being read.
     bool Prepare(AudioObjectID dev, std::wstring* why) override
+    {
+        busy.store(1);
+        const bool ok = PrepareMembers(dev, capture.load(), output.load(), why);
+        busy.store(0);
+        return ok;
+    }
+
+    bool PrepareMembers(AudioObjectID dev, InterfaceCapture* c, InterfaceRenderer* o,
+                        std::wstring* why)
     {
         const int devRate = (int)std::lround(ca::NominalRate(dev));
         if (devRate != sessionRate)
         {
-            // The device was reclocked under a running session, or was never
-            // at its rate. Either way the stream stays shut rather than
-            // playing at the wrong speed, and is opened again by itself once
-            // the rate is put back.
-            if (why) *why = FormatW(
-                L"%s is running at %d Hz and this session is running at %d Hz. "
-                L"Set %d Hz for it in Audio MIDI Setup, or make it the first "
-                L"output in the session so that the session follows it.",
-                ca::NameOf(dev).c_str(), devRate, sessionRate, sessionRate);
-            return false;
+            // Not converting is the point of these blocks, so the device has
+            // to be at the session's rate. Opened for the first time, or
+            // plugged in again (and come back at its own default, as USB
+            // interfaces do), it is asked to change - what starting a session
+            // has always done, and what ASIO did. Reclocked under a running
+            // session by somebody in Audio MIDI Setup, it is not argued with:
+            // the stream stays shut rather than playing at the wrong speed,
+            // and opens again by itself once the rate is put back.
+            std::wstring ignored;
+            if (!stream.Fresh() || !ca::SetNominalRate(dev, sessionRate, &ignored))
+            {
+                if (why) *why = FormatW(
+                    L"%s is running at %d Hz and this session is running at %d Hz. Set "
+                    L"%d Hz for it in Audio MIDI Setup, or make its output the first "
+                    L"output block in the session so that the session follows it.",
+                    ca::NameOf(dev).c_str(), devRate, sessionRate, sessionRate);
+                return false;
+            }
         }
+        if (c && !RelayoutCapture(c, dev, why)) return false;
+        if (o && !RelayoutOutput(o, dev, why)) return false;
         return true;
     }
 
@@ -183,6 +217,9 @@ bool SyncLocked(Hub& h, std::wstring* err)
     // The buffer size is the block's own setting (AsioSetBufferFrames), as it
     // was the driver's on Windows, so the stream leaves it alone.
     h.stream.SetLowLatency(false);
+    h.stream.SetSavedName(h.name);
+    // A device that is not connected starts the stream waiting for it: the
+    // session runs, and the interface is opened when it appears.
     h.running = h.stream.Start(h.uid, wantOut, wantIn, wantOut, &h, err);
     return h.running;
 }
@@ -196,6 +233,15 @@ void DropIfIdleLocked(const std::wstring& uid)
     if (h.capture.load() || h.output.load()) return;
     h.stream.Stop();
     g_hubs.erase(it);
+}
+
+// The hub for a device, made if need be. The caller holds g_lock.
+Hub& HubLocked(const std::wstring& uid, const std::wstring& name)
+{
+    std::unique_ptr<Hub>& slot = g_hubs[uid];
+    if (!slot) { slot.reset(new Hub()); slot->uid = uid; }
+    if (slot->name.empty()) slot->name = name;
+    return *slot;
 }
 
 // ---------------------------------------------------------------------------
@@ -228,32 +274,10 @@ public:
                             L"on it to pick one.";
             return false;
         }
-        const AudioObjectID dev = ca::DeviceByUID(m_uid);
-        if (dev == kAudioObjectUnknown || !ca::Alive(dev))
-        {
-            if (err) *err = FormatW(L"%s is not connected.", label.c_str());
-            return false;
-        }
 
-        ca::Layout layout;
-        if (!ca::LayoutOf(dev, true, &layout, err)) return false;
-        if (layout.Channels() <= 0)
-        {
-            if (err) *err = FormatW(L"%s has no inputs, so there is nothing for an "
-                                    L"Audio Interface Input block to record.",
-                                    label.c_str());
-            return false;
-        }
-
-        const int count = layout.Channels();
-        m_l = layout.ch[(size_t)ClampChannel(m_left, count)];
-        m_r = layout.ch[(size_t)ClampChannel(m_right, count)];
-        m_names.clear();
-        for (int i = 0; i < count; ++i) m_names.push_back(ca::ChannelName(dev, true, i));
-        m_packetFrames.store(ca::BufferFrameSize(dev));
-
-        // Held from here to the end: the conflicts are checked, and the rate
-        // changed, with nobody else able to attach in between.
+        // Held from here to the end: the conflicts are checked with nobody
+        // else able to attach in between. The device's rate and channels are
+        // the hub's business, on every open (Hub::Prepare).
         std::lock_guard<std::mutex> g(g_lock);
         auto found = g_hubs.find(m_uid);
         Hub* existing = found == g_hubs.end() ? nullptr : found->second.get();
@@ -270,24 +294,7 @@ public:
             return false;
         }
 
-        // The device may be at another rate. Asking it to change is what ASIO
-        // did, and most devices will; one locked to a digital input will not,
-        // and that is the only honest place to stop.
-        std::wstring why;
-        if (!ca::SetNominalRate(dev, m_rate, &why))
-        {
-            if (err) *err = FormatW(
-                L"%s is running at %.0f Hz and this session is running at %d Hz, and "
-                L"it would not change. Set %d Hz for it in Audio MIDI Setup, or let "
-                L"its output be the first output block in the session so that the "
-                L"session follows it instead.",
-                label.c_str(), ca::NominalRate(dev), m_rate, m_rate);
-            return false;
-        }
-
-        std::unique_ptr<Hub>& slot = g_hubs[m_uid];
-        if (!slot) { slot.reset(new Hub()); slot->uid = m_uid; }
-        Hub& h = *slot;
+        Hub& h = HubLocked(m_uid, m_name);
         h.sessionRate = m_rate;
         h.capture.store(this);
         if (!SyncLocked(h, err))
@@ -299,6 +306,7 @@ public:
             DropIfIdleLocked(m_uid);
             return false;
         }
+        m_hub.store(&h);
         m_attached = true;
         return true;
     }
@@ -308,6 +316,7 @@ public:
         std::lock_guard<std::mutex> g(g_lock);
         if (!m_attached) return;
         m_attached = false;
+        m_hub.store(nullptr);
         auto it = g_hubs.find(m_uid);
         if (it == g_hubs.end()) return;
         Hub& h = *it->second;
@@ -323,7 +332,48 @@ public:
         DropIfIdleLocked(m_uid);
     }
 
-    std::wstring TargetName() const override { return PairName(m_names, m_left, m_right); }
+    std::wstring TargetName() const override
+    {
+        std::lock_guard<std::mutex> g(m_namesLock);
+        return PairName(m_names, m_left, m_right);
+    }
+
+    // The hub's, which is the device's: both ends say the same thing, and the
+    // engine says it once.
+    std::wstring StatusText() const override
+    {
+        Hub* h = m_hub.load();
+        return h ? h->stream.StatusText() : std::wstring();
+    }
+
+    // Watching thread, IOProc stopped: which buffers this end's two channels
+    // are in, on the device as it is now.
+    bool Relayout(AudioObjectID dev, std::wstring* why)
+    {
+        ca::Layout layout;
+        if (!ca::LayoutOf(dev, true, &layout, why)) return false;
+        if (layout.Channels() <= 0)
+        {
+            if (why) *why = FormatW(L"%s has no inputs, so there is nothing for an Audio "
+                                    L"Interface Input block to record.",
+                                    ca::NameOf(dev).c_str());
+            return false;
+        }
+        const int count = layout.Channels();
+        m_l = layout.ch[(size_t)ClampChannel(m_left, count)];
+        m_r = layout.ch[(size_t)ClampChannel(m_right, count)];
+        std::vector<std::wstring> names;
+        for (int i = 0; i < count; ++i) names.push_back(ca::ChannelName(dev, true, i));
+        {
+            std::lock_guard<std::mutex> g(m_namesLock);
+            m_names.swap(names);
+        }
+        m_packetFrames.store(ca::BufferFrameSize(dev));
+        // Back to the cushion on every open, so a device that has come back
+        // does not bring a backlog with it.
+        Resync();
+        return true;
+    }
 
     // IOProc.
     void Push(const AudioBufferList* in, UInt32 frames)
@@ -354,14 +404,21 @@ private:
     std::wstring m_uid, m_name;
     int m_left, m_right;
     ca::ChannelSpot m_l, m_r;
+    mutable std::mutex m_namesLock;     // m_names: read by the status, set on open
     std::vector<std::wstring> m_names;
     std::vector<float> m_scratch;
+    std::atomic<Hub*> m_hub{ nullptr };
     bool m_attached = false;
 };
 
 void PushCapture(InterfaceCapture* c, const AudioBufferList* in, UInt32 frames)
 {
     c->Push(in, frames);
+}
+
+bool RelayoutCapture(InterfaceCapture* c, AudioObjectID dev, std::wstring* why)
+{
+    return c->Relayout(dev, why);
 }
 
 // ---------------------------------------------------------------------------
@@ -394,33 +451,11 @@ public:
                             L"on it to pick one.";
             return false;
         }
-        const AudioObjectID dev = ca::DeviceByUID(uid);
-        if (dev == kAudioObjectUnknown || !ca::Alive(dev))
-        {
-            if (err) *err = FormatW(L"%s is not connected.", label.c_str());
-            return false;
-        }
-
-        ca::Layout layout;
-        if (!ca::LayoutOf(dev, false, &layout, err)) return false;
-        if (layout.Channels() <= 0)
-        {
-            if (err) *err = FormatW(L"%s has no outputs, so there is nothing for an "
-                                    L"Audio Interface Output block to play to.",
-                                    label.c_str());
-            return false;
-        }
-
-        const int count = layout.Channels();
-        m_l = layout.ch[(size_t)ClampChannel(m_left, count)];
-        m_r = layout.ch[(size_t)ClampChannel(m_right, count)];
         m_rate = rate;
 
-        const UInt32 buffer = ca::BufferFrameSize(dev);
         // Capped at what the graph is ever asked for at once; a bigger device
-        // cycle is rendered in pieces (see DeviceRenderer's Open).
-        const size_t frames = (size_t)kMaxRenderBlock;
-        m_scratch.assign(frames * kChannels, 0.0f);
+        // cycle is rendered in pieces (see DeviceRenderer's Prepare).
+        m_scratch.assign((size_t)kMaxRenderBlock * kChannels, 0.0f);
 
         m_source = std::move(source);
         if (!m_source)
@@ -433,9 +468,6 @@ public:
                                        (size_t)CushionMostFor(rate));
             m_ring->PrimeSilence((size_t)PrimeFramesFor(rate));
         }
-        m_period.store(buffer);
-        m_buffer.store(buffer + ca::EdgeLatencyFrames(dev, false) +
-                       (m_source ? 0u : (unsigned)TargetBacklogFor(rate)));
 
         std::lock_guard<std::mutex> g(g_lock);
         auto found = g_hubs.find(uid);
@@ -447,20 +479,6 @@ public:
         else if (existing && existing->running && existing->sessionRate != rate)
             refusal = FormatW(L"%s is already in use by a session running at %d Hz.",
                               label.c_str(), existing->sessionRate);
-        else
-        {
-            // The master was asked for its rate before the session chose one
-            // (AsioQueryRate), so for it this only fails if somebody reclocked
-            // the device in between. Anything else is asked to follow the
-            // session, and refuses with a reason if it will not.
-            std::wstring why;
-            if (!ca::SetNominalRate(dev, rate, &why))
-                refusal = FormatW(
-                    L"%s is running at %.0f Hz and this session is running at %d Hz, and "
-                    L"it would not change. Set %d Hz for it in Audio MIDI Setup, or move "
-                    L"this block to the top of the outputs so the session follows it "
-                        L"instead.", label.c_str(), ca::NominalRate(dev), rate, rate);
-        }
         if (!refusal.empty())
         {
             if (err) *err = refusal;
@@ -468,9 +486,11 @@ public:
             m_ring.reset();
             return false;
         }
-        std::unique_ptr<Hub>& slot = g_hubs[uid];
-        if (!slot) { slot.reset(new Hub()); slot->uid = uid; }
-        Hub& h = *slot;
+        // The master was asked for its rate before the session chose one
+        // (ClockRateFor), so for it the hub's rate check only fails if
+        // somebody reclocked the device in between. Anything else is asked
+        // to follow the session, and refuses with a reason if it will not.
+        Hub& h = HubLocked(uid, m_name);
         h.sessionRate = rate;
         m_live.store(m_ring.get());
         h.output.store(this);
@@ -487,6 +507,7 @@ public:
             return false;
         }
         m_uid = uid;
+        m_hub.store(&h);
         m_attached = true;
         return true;
     }
@@ -496,6 +517,7 @@ public:
         std::lock_guard<std::mutex> g(g_lock);
         if (!m_attached) return;
         m_attached = false;
+        m_hub.store(nullptr);
         m_live.store(nullptr);
         auto it = g_hubs.find(m_uid);
         if (it != g_hubs.end())
@@ -523,6 +545,44 @@ public:
     // Core Audio has one number where WASAPI had two, as ASIO did: the buffer
     // the IOProc is called with is also the period it is called at.
     unsigned PeriodFrames() const override { return m_period.load(); }
+
+    std::wstring StatusText() const override
+    {
+        Hub* h = m_hub.load();
+        return h ? h->stream.StatusText() : std::wstring();
+    }
+
+    // Watching thread (or the starting one), IOProc stopped: this end's two
+    // channels on the device as it is now, and what it holds.
+    bool Relayout(AudioObjectID dev, std::wstring* why)
+    {
+        ca::Layout layout;
+        if (!ca::LayoutOf(dev, false, &layout, why)) return false;
+        if (layout.Channels() <= 0)
+        {
+            if (why) *why = FormatW(L"%s has no outputs, so there is nothing for an Audio "
+                                    L"Interface Output block to play to.",
+                                    ca::NameOf(dev).c_str());
+            return false;
+        }
+        const int count = layout.Channels();
+        m_l = layout.ch[(size_t)ClampChannel(m_left, count)];
+        m_r = layout.ch[(size_t)ClampChannel(m_right, count)];
+
+        const UInt32 buffer = ca::BufferFrameSize(dev);
+        m_period.store(buffer);
+        m_buffer.store(buffer + ca::EdgeLatencyFrames(dev, false) +
+                       (m_source ? 0u : (unsigned)TargetBacklogFor(m_rate)));
+        // A secondary starts again at its cushion, so one that has come back
+        // plays live audio rather than a backlog.
+        if (m_ring)
+        {
+            m_ring->Clear();
+            const size_t c = m_ring->Cushion();
+            m_ring->PrimeSilence(c ? c : (size_t)PrimeFramesFor(m_rate));
+        }
+        return true;
+    }
 
     // IOProc.
     void Fill(AudioBufferList* out, UInt32 frames)
@@ -577,12 +637,18 @@ private:
     std::atomic<Ring*> m_live{ nullptr };
     std::vector<float> m_scratch;
     std::atomic<unsigned> m_buffer{ 0 }, m_period{ 0 };
+    std::atomic<Hub*> m_hub{ nullptr };
     bool m_attached = false;
 };
 
 void FillOutput(InterfaceRenderer* r, AudioBufferList* out, UInt32 frames)
 {
     r->Fill(out, frames);
+}
+
+bool RelayoutOutput(InterfaceRenderer* r, AudioObjectID dev, std::wstring* why)
+{
+    return r->Relayout(dev, why);
 }
 
 void StandbyOutput(InterfaceRenderer* r, size_t frames)

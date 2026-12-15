@@ -335,18 +335,19 @@ const size_t kScratchFrames = 4096;
 class DeviceCapture : public CaptureSource, private ca::DeviceStream::Client
 {
 public:
-    DeviceCapture(std::wstring id, int rate)
+    DeviceCapture(std::wstring id, std::wstring name, int rate)
         : CaptureSource(rate), m_id(std::move(id)),
-          m_scratch(kScratchFrames * kChannels, 0.0f) {}
+          m_scratch(kScratchFrames * kChannels, 0.0f)
+    {
+        m_stream.SetSavedName(name);
+    }
     ~DeviceCapture() override { Stop(); }
 
+    // A device that is not connected is not a failure: the stream waits for
+    // it and the block is silent meanwhile (DeviceStream::Start).
     bool Start(std::wstring* err) override
     {
         m_stream.Stop();
-        // Primed before the IOProc can run rather than after, so that the
-        // first frames the device delivers land behind the cushion.
-        m_ring.Clear();
-        m_ring.PrimeSilence((size_t)PrimeFramesFor(m_rate));
         if (!m_stream.Start(m_id, false, true, false, this, err))
         {
             if (err && err->empty()) *err = L"Could not open the input device.";
@@ -356,6 +357,8 @@ public:
     }
 
     void Stop() override { m_stream.Stop(); }
+
+    std::wstring StatusText() const override { return m_stream.StatusText(); }
 
 private:
     // Watching thread, IOProc stopped.
@@ -376,6 +379,13 @@ private:
         }
         m_left = m_layout.ch[0];
         m_right = m_layout.Channels() > 1 ? m_layout.ch[1] : m_layout.ch[0];
+        // On every open, the first included: the ring starts again at its
+        // cushion, before the IOProc can run, so the first frames the device
+        // delivers land behind it - and a device that has come back does not
+        // bring with it whatever the ring held when it went, which would be
+        // latency for the rest of the session. The graph may be reading the
+        // ring meanwhile, which its lock allows.
+        Resync();
         return true;
     }
 
@@ -422,9 +432,10 @@ private:
 
 }  // namespace
 
-std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId, int rate)
+std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId, int rate,
+                                                 const std::wstring& deviceName)
 {
-    return std::unique_ptr<CaptureSource>(new DeviceCapture(endpointId, rate));
+    return std::unique_ptr<CaptureSource>(new DeviceCapture(endpointId, deviceName, rate));
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +462,7 @@ std::unique_ptr<CaptureSource> MakeDeviceCapture(const std::wstring& endpointId,
 struct DeviceRenderer::Impl : public ca::DeviceStream::Client
 {
     int rate = kDefaultRate;
+    std::wstring savedName;         // the block's, for finding the device by name
     Renderer::SourceFn source;
     std::unique_ptr<Ring> ring;
     int ringRate = 0;
@@ -524,6 +536,18 @@ struct DeviceRenderer::Impl : public ca::DeviceStream::Client
         // simply rendered in pieces by Cycle's loop.
         const size_t frames = (size_t)kMaxRenderBlock;
         mix.assign(frames * kChannels, 0.0f);
+
+        // A secondary starts again at its cushion on every open, so one
+        // that has come back plays live audio rather than a backlog. While
+        // it was away its ring was drained in real time (Standby), so this
+        // is a few milliseconds at most; the master may be writing to the
+        // ring meanwhile, which its lock allows.
+        if (ring && !source)
+        {
+            ring->Clear();
+            const size_t c = ring->Cushion();
+            ring->PrimeSilence(c ? c : (size_t)PrimeFramesFor(rate));
+        }
         return true;
     }
 
@@ -562,7 +586,8 @@ struct DeviceRenderer::Impl : public ca::DeviceStream::Client
 
     // The device has gone. A master keeps the session's clock going without
     // it, so that recorders and the other outputs carry on; a secondary
-    // drains its ring so that it comes back to live audio, not to a backlog.
+    // drains its ring so that the master's writes do not pile up against the
+    // ceiling, counting a dropout on every one, while nobody is listening.
     int StandbyRate() override { return rate; }
     void Standby(size_t frames) override
     {
@@ -617,6 +642,7 @@ bool DeviceRenderer::Start(const std::wstring& endpointId, int rate, SourceFn so
         d.live.store(d.ring.get());
     }
 
+    d.stream.SetSavedName(endpointId.empty() ? std::wstring() : d.savedName);
     if (!d.stream.Start(endpointId, true, false, true, &d, err))
     {
         if (err && err->empty()) *err = L"Could not open the output device.";
@@ -639,6 +665,10 @@ void DeviceRenderer::Write(const float* src, size_t frames)
 {
     if (Ring* r = m_impl->live.load()) r->Write(src, frames);
 }
+
+void DeviceRenderer::Configure(const Block& b) { m_impl->savedName = b.deviceName; }
+
+std::wstring DeviceRenderer::StatusText() const { return m_impl->stream.StatusText(); }
 
 unsigned DeviceRenderer::BufferFrames() const { return m_impl->bufferFrames.load(); }
 unsigned DeviceRenderer::PeriodFrames() const { return m_impl->periodFrames.load(); }

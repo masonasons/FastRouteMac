@@ -142,25 +142,38 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
     // endpoint needs no conversion and can be opened on the low latency path.
     // A master whose rate differs from the one already running means every
     // stream has to be rebuilt, so hand that case straight to Start().
-    std::wstring masterDevice;
+    std::wstring masterDevice, masterName, masterKey;
     bool masterIsAsio = false;
     for (const Block& b : s.blocks)
         if (b.Kind() == BlockKind::Output)
         {
             masterDevice = b.deviceId;
+            masterName = b.deviceName;
+            masterKey = KeyFor(b);
             masterIsAsio = (b.typeId == BT_OUT_ASIO);
             break;
         }
 
+    // macOS: the device is asked, found by its UID or by the name the block
+    // saved (ClockRateFor). One that is not connected - unplugged, or still
+    // waking up at login - leaves the rate it last ran at in this run, or the
+    // default; the session starts on a stand-in clock and the device is
+    // converted at its edge when it appears.
+    //
+    // A device output that is still the same block as the running master
+    // keeps the running rate even if the device has been reclocked since: it
+    // converts at its edge rather than playing at the wrong speed, so nothing
+    // needs rebuilding - and rebuilding would start every recording on a new
+    // file for the sake of a volume change. An interface output cannot
+    // convert (not converting is its point), so for it the device decides.
     int wantRate = kDefaultRate;
-    if (masterIsAsio)
+    if (!masterIsAsio && !m_nodes.empty() && masterKey == m_masterKey)
+        wantRate = m_rate;
+    else
     {
-        // The driver decides, and it is opened to ask. A driver that cannot
-        // be asked leaves the default, and starting it will then say why.
-        if (!AsioQueryRate(masterDevice, &wantRate)) wantRate = kDefaultRate;
+        wantRate = ClockRateFor(masterDevice, masterName);
+        if (wantRate <= 0) wantRate = kDefaultRate;
     }
-    else if (!QueryEndpointFormat(masterDevice, true, &wantRate, nullptr))
-        wantRate = kDefaultRate;
 
     if (!m_nodes.empty() && wantRate != m_rate)
     {
@@ -293,7 +306,7 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
         }
         else if (b.typeId == BT_INPUT_DEVICE)
         {
-            n->capture = MakeDeviceCapture(b.deviceId, m_rate);
+            n->capture = MakeDeviceCapture(b.deviceId, m_rate, b.deviceName);
             if (!n->capture->Start(err)) return false;
         }
         else if (b.typeId == BT_INPUT_STREAM)
@@ -316,7 +329,7 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
             // Audio tap is told which processes to leave out, and FastRoute
             // always leaves itself out, so there is no loop to refuse: a
             // session may capture a device and play back to it.
-            n->capture = MakeSystemCapture(b.deviceId, b.excludeApps, m_rate);
+            n->capture = MakeSystemCapture(b.deviceId, b.excludeApps, m_rate, b.deviceName);
             if (!n->capture->Start(err)) return false;
         }
         else if (b.typeId == BT_INPUT_NET)
@@ -332,6 +345,7 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
         else if (b.typeId == BT_OUTPUT_DEVICE)
         {
             n->renderer.reset(new DeviceRenderer());   // started once the master is known
+            n->renderer->Configure(b);                  // its saved name, to find it by
         }
         else if (b.typeId == BT_INPUT_ASIO)
         {
@@ -511,6 +525,7 @@ bool Engine::ApplySession(const Session& s, std::wstring* err, bool* graphIntact
 
         m_nodes.swap(next);
         m_master = needClock ? kNone : newMaster;
+        m_masterKey = masterKey;
     }
 
     // ---- Phase F: start the clock, then retire what is left ---------------
@@ -586,6 +601,7 @@ void Engine::Stop()
         std::lock_guard<std::mutex> lock(m_graph);
         retired.swap(m_nodes);
         m_master = kNone;
+        m_masterKey.clear();
     }
     for (std::unique_ptr<Node>& n : retired)
     {
@@ -636,6 +652,15 @@ void Engine::GetStatus(Status* st)
             std::wstring line = n->net->StatusText();
             if (!line.empty()) st->blockStatus.push_back(line);
         }
+        // macOS: a device that has gone, or come back, says so. Said once
+        // however many blocks share it - an interface's input and output
+        // are one device, and go and come back together.
+        std::wstring dev = n->capture ? n->capture->StatusText()
+                         : n->renderer ? n->renderer->StatusText() : std::wstring();
+        if (!dev.empty() &&
+            std::find(st->blockStatus.begin(), st->blockStatus.end(), dev) ==
+                st->blockStatus.end())
+            st->blockStatus.push_back(dev);
         if (n->capture && st->following.empty()) st->following = n->capture->TargetName();
         // With several recordings going, the one that has written most is the
         // one worth reporting: it is the recording somebody is waiting on. The
@@ -658,6 +683,13 @@ void Engine::GetStatus(Status* st)
     Renderer* clock = (m_master < m_nodes.size()) ? m_nodes[m_master]->renderer.get()
                                                         : m_clock.get();
     if (!clock) return;
+    if (clock == m_clock.get())
+    {
+        // The stand-in clock of a session that only records has no block of
+        // its own, but its device can go away all the same.
+        const std::wstring line = m_clock->StatusText();
+        if (!line.empty()) st->blockStatus.push_back(line);
+    }
 
     // What the output endpoint holds, and the deepest capture ring feeding it.
     size_t out = clock->BufferFrames();

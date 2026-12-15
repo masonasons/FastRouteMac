@@ -894,10 +894,49 @@ static FRReadFields BuildApplication(FRBlockWindow* w, const Block& b)
 // Input / output device block
 // ---------------------------------------------------------------------------
 
+static char kDeviceWatchKey;
+
+// Runs `refresh` on the main thread whenever devices come or go or a default
+// changes, for as long as `owner` lives and is in a window. The audio side
+// calls from a queue of its own; PostToMain rather than the main queue, so a
+// refresh is not held up while a sheet or a menu is up. `refresh` is owned by
+// `owner` and held only weakly from the audio side, so a closed window takes
+// its watch with it; it should hold `owner` weakly too.
+static void RefreshOnDeviceChange(NSView* owner, void (^refresh)(void))
+{
+    FRBlockDialogAction* holder = [FRBlockDialogAction new];
+    holder.block = refresh;
+    objc_setAssociatedObject(owner, &kDeviceWatchKey, holder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak FRBlockDialogAction* wh = holder;
+    __weak NSView* wo = owner;
+    auto token = std::make_shared<int>(0);
+    *token = WatchDevices([wh, wo, token] {
+        PostToMain([wh, wo, token] {
+            FRBlockDialogAction* h = wh;
+            NSView* o = wo;
+            if (!h || !o || !o.window)
+            {
+                UnwatchDevices(*token);
+                return;
+            }
+            if (h.block) h.block();
+        });
+    });
+}
+
 // "System default" first, then every device, the current default marked. The
 // rows' tags index `endpoints`; -1 is the default.
+//
+// A device the block names that is not connected stays in the list, chosen,
+// as "<name> (not connected)": the block still means it, a running session is
+// waiting for it, and dropping it would quietly turn the block into one on the
+// system default the moment anything else in the window was touched.
+//
+// The control is only touched when something in it has changed, so a refresh
+// that finds the same devices does not make VoiceOver read the popup again.
 static void FillDevicePopup(NSPopUpButton* p, std::vector<AudioEndpoint>& endpoints,
-                            bool render, const std::wstring& keepId)
+                            bool render, const std::wstring& keepId,
+                            const std::wstring& keepName)
 {
     endpoints = EnumEndpoints(render);
     std::vector<std::wstring> titles{ L"System default" };
@@ -911,7 +950,21 @@ static void FillDevicePopup(NSPopUpButton* p, std::vector<AudioEndpoint>& endpoi
         values.push_back((int)i);
         if (!keepId.empty() && endpoints[i].id == keepId) select = (int)i;
     }
-    FillPopup(p, titles, values, select);
+    if (select < 0 && !keepId.empty())
+    {
+        AudioEndpoint gone;
+        gone.id = keepId;
+        gone.name = keepName.empty() ? keepId : keepName;
+        endpoints.push_back(gone);
+        titles.push_back(FormatW(L"%s (not connected)", gone.name.c_str()));
+        values.push_back((int)endpoints.size() - 1);
+        select = (int)endpoints.size() - 1;
+    }
+
+    bool same = p.numberOfItems == (NSInteger)titles.size() && PopupValue(p, -2) == select;
+    for (size_t i = 0; same && i < titles.size(); ++i)
+        same = [[p itemAtIndex:(NSInteger)i].title isEqualToString:NS(titles[i])];
+    if (!same) FillPopup(p, titles, values, select);
 }
 
 // The device a popup is on now, as an id; empty for the system default.
@@ -920,6 +973,30 @@ static std::wstring DevicePopupId(NSPopUpButton* p, const std::vector<AudioEndpo
     const int at = PopupValue(p, -1);
     return (at >= 0 && (size_t)at < endpoints.size()) ? endpoints[(size_t)at].id
                                                       : std::wstring();
+}
+
+static std::wstring DevicePopupName(NSPopUpButton* p,
+                                    const std::vector<AudioEndpoint>& endpoints)
+{
+    const int at = PopupValue(p, -1);
+    return (at >= 0 && (size_t)at < endpoints.size()) ? endpoints[(size_t)at].name
+                                                      : std::wstring();
+}
+
+// Keeps a device popup's list as the devices are now, whatever is chosen
+// staying chosen - including a chosen device that has just been unplugged,
+// which becomes "(not connected)" rather than vanishing.
+static void KeepDevicePopupCurrent(NSPopUpButton* p,
+                                   std::shared_ptr<std::vector<AudioEndpoint>> endpoints,
+                                   bool render)
+{
+    __weak NSPopUpButton* wp = p;
+    RefreshOnDeviceChange(p, ^{
+        NSPopUpButton* pop = wp;
+        if (!pop) return;
+        FillDevicePopup(pop, *endpoints, render, DevicePopupId(pop, *endpoints),
+                        DevicePopupName(pop, *endpoints));
+    });
 }
 
 static void ReadDevicePopup(NSPopUpButton* p, const std::vector<AudioEndpoint>& endpoints,
@@ -947,11 +1024,15 @@ static FRReadFields BuildDevice(FRBlockWindow* w, const Block& b)
 
     NSPopUpButton* dev = [d addPopup:render ? @"Output device:" : @"Input device:"
                                items:@[] selected:-1];
-    FillDevicePopup(dev, *endpoints, render, b.deviceId);
+    FillDevicePopup(dev, *endpoints, render, b.deviceId, b.deviceName);
+    // The list follows the devices by itself; Refresh stays for whoever
+    // wants to be sure.
+    KeepDevicePopupCurrent(dev, endpoints, render);
     NSButton* refresh = Button(d, @"Refresh", ^{
         // Whatever is chosen now stays chosen: the list is refreshed to pick
         // up a device plugged in since, not to start again.
-        FillDevicePopup(dev, *endpoints, render, DevicePopupId(dev, *endpoints));
+        FillDevicePopup(dev, *endpoints, render, DevicePopupId(dev, *endpoints),
+                        DevicePopupName(dev, *endpoints));
         [wd.window makeFirstResponder:dev];
     });
     AddToRow(dev, refresh);
@@ -1044,7 +1125,8 @@ static FRReadFields BuildSystem(FRBlockWindow* w, const Block& b)
 
     NSPopUpButton* dev = [d addPopup:@"Capture what is playing on this device:"
                                items:@[] selected:-1];
-    FillDevicePopup(dev, *endpoints, true, b.deviceId);
+    FillDevicePopup(dev, *endpoints, true, b.deviceId, b.deviceName);
+    KeepDevicePopupCurrent(dev, endpoints, true);
 
     FRList* list = [d addList:@"Exclude these applications:" rows:7];
     list.checkable = YES;
@@ -1089,7 +1171,8 @@ static FRReadFields BuildSystem(FRBlockWindow* w, const Block& b)
         // Keep what is ticked: refreshing is for picking up an application
         // that has started since, not for starting again.
         std::vector<std::wstring> keep = readList();
-        FillDevicePopup(dev, *endpoints, true, DevicePopupId(dev, *endpoints));
+        FillDevicePopup(dev, *endpoints, true, DevicePopupId(dev, *endpoints),
+                        DevicePopupName(dev, *endpoints));
         fill(keep);
         [wd.window makeFirstResponder:list.table];
     });
@@ -2432,7 +2515,13 @@ static FRReadFields BuildInterface(FRBlockWindow* w, const Block& b)
             values.push_back((int)st->devices.size() - 1);
             select = (int)st->devices.size() - 1;
         }
-        FillPopup(device, titles, values, select);
+        // Left alone when nothing in it has changed, so a device coming and
+        // going elsewhere does not make VoiceOver read this popup again.
+        bool same = device.numberOfItems == (NSInteger)titles.size() &&
+                    PopupValue(device, -2) == select;
+        for (size_t i = 0; same && i < titles.size(); ++i)
+            same = [[device itemAtIndex:(NSInteger)i].title isEqualToString:NS(titles[i])];
+        if (!same) FillPopup(device, titles, values, select);
     };
 
     void (^fillChannels)(void) = ^{
@@ -2589,6 +2678,28 @@ static FRReadFields BuildInterface(FRBlockWindow* w, const Block& b)
     fillChannels();
     fillClock();
     updateNote();
+
+    // Devices coming and going: the list follows, and if the chosen interface
+    // is one of them, what it has to offer is asked again - the channels and
+    // the note come back the moment it is plugged in. The choices made in the
+    // window are kept, as Look again keeps them.
+    __weak NSPopUpButton* wdevice = device;
+    __weak NSPopUpButton* wleft = left;
+    __weak NSPopUpButton* wright = right;
+    RefreshOnDeviceChange(device, ^{
+        if (!wdevice) return;
+        const bool had = st->facts.ok;
+        fillDevices(deviceId(), deviceName());
+        query();
+        if (st->facts.ok != had)
+        {
+            st->wantL = PopupValue(wleft, st->wantL);
+            st->wantR = PopupValue(wright, st->wantR);
+            fillChannels();
+            fillClock();
+            updateNote();
+        }
+    });
 
     return ^(Block& e, std::wstring& why) {
         (void)why;

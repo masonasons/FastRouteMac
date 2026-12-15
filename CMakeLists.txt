@@ -47,6 +47,8 @@ set(CORE_SOURCES
     src/audio/devices.mm
     src/audio/capture.mm
     src/audio/interface.mm
+    # What to do when a device goes away and comes back, as plain decisions
+    src/audio/recovery.cpp
     # Process taps and the foreground application
     src/audio/taps.mm
     src/audio/foreground.mm
